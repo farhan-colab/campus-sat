@@ -12,6 +12,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from sqlalchemy.orm import sessionmaker
 
+from campus_sat.api.setup import router as setup_router
 from campus_sat.api.snapshots import router as snapshots_router
 from campus_sat.db.models import Base
 from campus_sat.db.session import build_engine, build_session_factory, database_url
@@ -39,6 +40,7 @@ def create_app(
     app.state.actors = actors if actors is not None else ActorDirectory()
 
     app.include_router(snapshots_router)
+    app.include_router(setup_router)
     return app
 
 

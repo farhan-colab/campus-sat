@@ -1,0 +1,314 @@
+"""Setup master data: the draft, its validation gate and published versions.
+
+The draft is the one row being edited; every save is validated first
+(`validate_setup`) and audited. Publishing re-validates, copies the draft into
+an immutable `SetupVersion` and audits it; a version is never updated.
+"""
+
+from __future__ import annotations
+
+import csv
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from campus_sat.audit.ledger import append_audit
+from campus_sat.db.models import SetupDraftRow, SetupVersion, Snapshot
+from campus_sat.ib.adapter import IBAdapter
+from campus_sat.rbac.capabilities import Actor
+from campus_sat.setup.validation import (
+    FacultySetup,
+    SetupDraft,
+    ValidationError,
+    validate_setup,
+)
+
+#: The draft is a singleton row: this is its primary key.
+DRAFT_ID = 1
+
+
+class SetupRejected(ValueError):
+    """The draft failed validation; `errors` says why."""
+
+    def __init__(self, errors: list[ValidationError]) -> None:
+        self.errors = errors
+        super().__init__("; ".join(error.reason for error in errors))
+
+
+class DraftNotFound(LookupError):
+    pass
+
+
+class SetupVersionNotFound(LookupError):
+    pass
+
+
+class RejectedRow(BaseModel):
+    """One CSV row that did not load, by file line number, with the reason."""
+
+    row: int
+    reason: str
+
+
+class ImportResult(BaseModel):
+    loaded: int
+    rejected: list[RejectedRow]
+
+
+class SetupVersionView(BaseModel):
+    setup_version_id: uuid.UUID
+    version: int
+    published_at: str
+    published_by: str
+    setup: dict
+
+
+class PublishResult(BaseModel):
+    setup_version_id: uuid.UUID
+    published_at: str
+    published_by: str
+
+
+def _iso_utc(value: datetime) -> str:
+    """ISO-8601 in UTC. SQLite drops tzinfo, so naive values are taken as UTC."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def latest_snapshot(session: Session) -> Snapshot | None:
+    """The most recent snapshot: setup is validated against it when present."""
+    return session.scalar(select(Snapshot).order_by(Snapshot.pulled_at.desc(), Snapshot.id.desc()))
+
+
+def prefill(ib: IBAdapter | None, term_id: str | None) -> SetupDraft:
+    """An empty draft whose faculty come from IB (the only dataset IB holds)."""
+    if ib is None or term_id is None:
+        return SetupDraft()
+    try:
+        rows = ib.fetch_faculty(term_id)
+    except KeyError:
+        return SetupDraft()
+    return SetupDraft(
+        faculty=[
+            FacultySetup(
+                id=row.faculty_id,
+                courses=list(row.qualified_courses),
+                contact_hour_limit=row.contact_hour_limit,
+            )
+            for row in rows
+        ]
+    )
+
+
+def get_draft(session: Session) -> SetupDraftRow | None:
+    return session.get(SetupDraftRow, DRAFT_ID)
+
+
+def draft_payload(session: Session) -> dict:
+    row = get_draft(session)
+    return SetupDraft.from_payload(row.payload if row else {}).to_payload()
+
+
+def save_draft(
+    session: Session,
+    draft: SetupDraft,
+    actor: Actor,
+    snapshot: Snapshot | None = None,
+) -> dict:
+    """Validate and store the draft. Raises `SetupRejected` and stores nothing on error."""
+    errors = validate_setup(draft, snapshot)
+    if errors:
+        raise SetupRejected(errors)
+
+    row = get_draft(session)
+    before = row.payload if row is not None else None
+    after = draft.to_payload()
+    if row is None:
+        row = SetupDraftRow(id=DRAFT_ID, payload=after, updated_by=actor.actor_id)
+        session.add(row)
+    else:
+        row.payload = after
+        row.updated_by = actor.actor_id
+
+    append_audit(
+        session,
+        actor=actor,
+        action="SETUP_DRAFT_UPDATED",
+        entity="setup_draft",
+        entity_id=str(DRAFT_ID),
+        before=before,
+        after=after,
+    )
+    session.commit()
+    return after
+
+
+def publish_setup(
+    session: Session,
+    draft: SetupDraft | None,
+    actor: Actor,
+    snapshot: Snapshot | None = None,
+) -> SetupVersion:
+    """Freeze `draft` into a new immutable `SetupVersion` and audit it.
+
+    `draft=None` publishes the stored draft (what the API does); a caller that
+    already holds the draft passes it directly.
+    """
+    if draft is None:
+        row = get_draft(session)
+        if row is None:
+            raise DraftNotFound("no setup draft to publish")
+        draft = SetupDraft.from_payload(row.payload)
+
+    errors = validate_setup(draft, snapshot)
+    if errors:
+        raise SetupRejected(errors)
+
+    latest = session.scalar(select(SetupVersion).order_by(SetupVersion.version.desc()))
+    version = SetupVersion(
+        id=uuid.uuid4(),
+        version=(latest.version + 1) if latest else 1,
+        payload=draft.to_payload(),
+        published_by=actor.actor_id,
+    )
+    session.add(version)
+    session.flush()
+
+    append_audit(
+        session,
+        actor=actor,
+        action="SETUP_PUBLISHED",
+        entity="setup_version",
+        entity_id=str(version.id),
+        before=None,
+        after=version.payload,
+    )
+    session.commit()
+    return version
+
+
+#: CSV header -> the draft partition it fills. First column is the target,
+#: second the allowed value (`room_course_types` is the only partitioned one).
+IMPORT_COLUMNS: dict[tuple[str, str], str] = {
+    ("room", "course_type"): "room_course_types",
+}
+
+
+@dataclass(frozen=True)
+class _ParsedCsv:
+    """The import file, once its header has been matched to a partition."""
+
+    partition: str
+    target_column: str
+    value_column: str
+    rows: list[dict[str, str]]
+
+
+def _parse_csv(text: str) -> _ParsedCsv | str:
+    """The parsed file, or the reason its header cannot be imported."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "the import file is empty"
+    header = [cell.strip().lower() for cell in next(csv.reader([lines[0]]))]
+    partition = IMPORT_COLUMNS.get(tuple(header))
+    if partition is None:
+        expected = [f"{target},{value}" for target, value in IMPORT_COLUMNS]
+        return f"unrecognised header {header}: expected one of {expected}"
+    rows = [
+        {
+            column: (cells[index].strip() if index < len(cells) else "")
+            for index, column in enumerate(header)
+        }
+        for cells in (next(csv.reader([line])) for line in lines[1:])
+    ]
+    return _ParsedCsv(
+        partition=partition,
+        target_column=header[0],
+        value_column=header[1],
+        rows=rows,
+    )
+
+
+def import_csv(
+    session: Session,
+    text: str,
+    actor: Actor,
+    snapshot: Snapshot | None = None,
+) -> ImportResult:
+    """Load the valid rows of a CSV into the draft; report each rejected row.
+
+    Every row goes through the same `validate_setup` as the structured PUT, so
+    the import can never accept what the form rejects. Valid rows are saved
+    together; a row is rejected when the draft *with* it would be invalid.
+    """
+    parsed = _parse_csv(text)
+    if isinstance(parsed, str):
+        return ImportResult(loaded=0, rejected=[RejectedRow(row=1, reason=parsed)])
+
+    candidate = SetupDraft.from_payload(draft_payload(session))
+    loaded = 0
+    rejected: list[RejectedRow] = []
+    for line_number, cells in enumerate(parsed.rows, start=2):
+        target_value = cells.get(parsed.target_column, "")
+        allowed = cells.get(parsed.value_column, "")
+        if not target_value:
+            rejected.append(
+                RejectedRow(
+                    row=line_number,
+                    reason=f"{parsed.target_column} is required (got an empty value)",
+                )
+            )
+            continue
+        if not allowed:
+            rejected.append(
+                RejectedRow(
+                    row=line_number,
+                    reason=f"{parsed.value_column} is required (got an empty value)",
+                )
+            )
+            continue
+
+        trial = candidate.model_copy(deep=True)
+        getattr(trial.partitions, parsed.partition).setdefault(target_value, set()).add(allowed)
+        errors = validate_setup(trial, snapshot)
+        if errors:
+            rejected.append(
+                RejectedRow(row=line_number, reason="; ".join(e.reason for e in errors))
+            )
+            continue
+        candidate = trial
+        loaded += 1
+
+    if loaded:
+        save_draft(session, candidate, actor, snapshot)
+    return ImportResult(loaded=loaded, rejected=rejected)
+
+
+def get_setup_version(session: Session, version_id: uuid.UUID) -> SetupVersion:
+    version = session.get(SetupVersion, version_id)
+    if version is None:
+        raise SetupVersionNotFound(str(version_id))
+    return version
+
+
+def to_version_view(version: SetupVersion) -> SetupVersionView:
+    return SetupVersionView(
+        setup_version_id=version.id,
+        version=version.version,
+        published_at=_iso_utc(version.published_at),
+        published_by=version.published_by,
+        setup=version.payload,
+    )
+
+
+def to_publish_result(version: SetupVersion) -> PublishResult:
+    return PublishResult(
+        setup_version_id=version.id,
+        published_at=_iso_utc(version.published_at),
+        published_by=version.published_by,
+    )

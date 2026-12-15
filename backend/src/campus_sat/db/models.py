@@ -53,6 +53,33 @@ class SnapshotRow(Base):
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
 
 
+class SetupDraftRow(Base):
+    """The single setup draft being edited.
+
+    There is exactly one row (id 1); each save replaces its payload and appends
+    an audit entry. Publishing copies it into `SetupVersion`.
+    """
+
+    __tablename__ = "setup_drafts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(128), nullable=False)
+
+
+class SetupVersion(Base):
+    """A published setup version: immutable once written, only ever inserted."""
+
+    __tablename__ = "setup_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    version: Mapped[int] = mapped_column(unique=True, nullable=False, index=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    published_by: Mapped[str] = mapped_column(String(128), nullable=False)
+
+
 class AuditEntry(Base):
     __tablename__ = "audit_entries"
 
