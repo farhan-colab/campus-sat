@@ -1,4 +1,11 @@
-"""FastAPI application factory."""
+"""FastAPI application factory.
+
+`create_app` is the injected-args factory tests use; `build_dev_app` wires the
+runnable configuration from the environment (see `campus_sat.dev`).
+
+Run the dev server with `python -m campus_sat` (or `campus-sat-dev`), which
+serves `build_dev_app()` on http://127.0.0.1:8000 for the frontend dev proxy.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +15,9 @@ from sqlalchemy.orm import sessionmaker
 from campus_sat.api.snapshots import router as snapshots_router
 from campus_sat.db.models import Base
 from campus_sat.db.session import build_engine, build_session_factory, database_url
+from campus_sat.dev import make_dev_actors, make_dev_fixture
 from campus_sat.ib.adapter import IBAdapter
+from campus_sat.ib.fake_ib import FakeIB
 from campus_sat.rbac.capabilities import ActorDirectory
 
 
@@ -31,3 +40,11 @@ def create_app(
 
     app.include_router(snapshots_router)
     return app
+
+
+def build_dev_app() -> FastAPI:
+    """The runnable app: dev fixture IB + Registrar actor + configured database."""
+    return create_app(
+        ib=FakeIB(make_dev_fixture()),
+        actors=make_dev_actors(),
+    )

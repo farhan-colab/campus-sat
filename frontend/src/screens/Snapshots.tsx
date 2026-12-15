@@ -62,6 +62,7 @@ export function Snapshots({ actorId }: SnapshotsProps) {
             <th>Pulled at</th>
             <th>Pulled by</th>
             <th>Students</th>
+            <th>Sections</th>
             <th>Source gaps</th>
           </tr>
         </thead>
@@ -71,13 +72,14 @@ export function Snapshots({ actorId }: SnapshotsProps) {
               <td>{snapshot.term_id}</td>
               <td>{snapshot.pulled_at}</td>
               <td>{snapshot.pulled_by}</td>
-              <td>{snapshot.contents.students ?? 0}</td>
+              <td>{snapshot.contents.students}</td>
+              <td>{snapshot.contents.sections}</td>
               <td>{snapshot.source_gaps.join(", ")}</td>
             </tr>
           ))}
           {snapshots.length === 0 && (
             <tr>
-              <td colSpan={5}>No snapshots yet.</td>
+              <td colSpan={6}>No snapshots yet.</td>
             </tr>
           )}
         </tbody>

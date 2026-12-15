@@ -59,9 +59,14 @@ def actors(registrar, non_registrar) -> ActorDirectory:
 
 
 @pytest.fixture()
-def client(session_factory, term_fixture, actors) -> TestClient:
+def fake_ib(term_fixture) -> FakeIB:
+    return FakeIB(term_fixture)
+
+
+@pytest.fixture()
+def client(session_factory, fake_ib, actors) -> TestClient:
     app = create_app(
-        ib=FakeIB(term_fixture),
+        ib=fake_ib,
         session_factory=session_factory,
         actors=actors,
     )

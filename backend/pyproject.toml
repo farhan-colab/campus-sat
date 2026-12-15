@@ -24,6 +24,9 @@ dev = [
     "hypothesis",
 ]
 
+[project.scripts]
+campus-sat-dev = "campus_sat.__main__:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

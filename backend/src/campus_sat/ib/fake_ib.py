@@ -108,6 +108,10 @@ class FakeIB:
         self._check_term(term_id)
         return self.seed.source_gaps()
 
+    def section_keys(self, term_id: str) -> list[SectionKey]:
+        self._check_term(term_id)
+        return [key for key in self.seed.sections if key.term_id == term_id]
+
     def read_sections(
         self, term_id: str, keys: list[SectionKey]
     ) -> dict[SectionKey, SectionRecordDTO]:

@@ -58,3 +58,15 @@ class SourceGapReporting(Protocol):
     """
 
     def source_gaps(self, term_id: str) -> list[str]: ...
+
+
+@runtime_checkable
+class SectionKeyReporting(Protocol):
+    """Optional adapter capability: lists the term's existing section keys.
+
+    `read_sections` needs keys, and the core port has no listing call, so an
+    adapter that can enumerate sections implements this; snapshot ingestion
+    then reads each key's section record into the snapshot.
+    """
+
+    def section_keys(self, term_id: str) -> list[SectionKey]: ...

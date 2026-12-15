@@ -1,7 +1,8 @@
 """SQLAlchemy models for the walking skeleton.
 
-Snapshots and audit entries are append-only: neither model exposes an update
-path, and the services that write them only ever insert.
+Snapshots, their normalised rows and audit entries are append-only: none of
+these models exposes an update path, and the services that write them only
+ever insert.
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, String, Text, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, Uuid
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -31,6 +32,25 @@ class Snapshot(Base):
     contents: Mapped[dict] = mapped_column(JSON, nullable=False)
     raw_payloads: Mapped[dict] = mapped_column(JSON, nullable=False)
     source_gaps: Mapped[list] = mapped_column(JSON, nullable=False)
+
+
+class SnapshotRow(Base):
+    """One normalised row of one dataset, frozen into a snapshot.
+
+    Rows are written once, when the snapshot is created, and are only ever
+    read afterwards; `(snapshot_id, dataset, ordinal)` identifies a row and
+    `ordinal` preserves the order IB returned the dataset in.
+    """
+
+    __tablename__ = "snapshot_rows"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    snapshot_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("snapshots.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    dataset: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    ordinal: Mapped[int] = mapped_column(nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
 
 
 class AuditEntry(Base):
