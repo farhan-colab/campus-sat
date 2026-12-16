@@ -165,6 +165,8 @@ Runs on Snapshot 1. Output: per course — projected demand (students), projecte
 4. Fits the student's **term unit cap** (R2; CGPA-governed where applicable) — the cap is a fetched/configured value, never hardcoded.
 5. Course is offered/scheduled for term T in PeopleSoft (R5).
 
+**Projection is per-course, not load-aware (settled):** the unit cap is checked per course; a student may count as demand for several eligible courses in the same term and total projected load across courses is **not** bounded. Accepted trade-off: tier prioritisation stays simple and explainable, and Registrar per-course overrides (§7.4) correct over-projection.
+
 ### 7.2 Demand tiers (priority order when seats/instructors are scarce)
 | Tier | Population | Rule |
 |---|---|---|
@@ -273,6 +275,13 @@ After Registrar approval of the chosen option (§11):
 
 ## 11. Approval, Audit & Rollback
 
+### 11.0 Registrar exception editor (Phase 1, settled)
+The Registrar can hand-edit section placements (day/time/room/faculty) for conflicting or exceptional cases the solver cannot satisfy. Human space is deliberate: real-life issues need a human owner of the final schedule. A hand edit is governed exactly like a solver change:
+- It forms a **versioned proposal** (§11 below) with a solver-computed impact preview (clashes created/resolved, students affected, overloads) shown before approval.
+- It requires explicit Registrar approval and is recorded in the audit ledger.
+- It is exported to PeopleSoft through the same idempotent batch path (§10.2).
+- It is logged as a **solver gap** (input scenario + what the human did) so manual edits also feed later solver improvement. Manual edits are never silent.
+
 - Every schedule change is a **versioned proposal**: `{baseVersion, proposedVersion, diff, impactReportId, requestedBy, approvedBy, status}`.
 - Approval authority: Registrar role (Phase 1). No change reaches PeopleSoft without an approval record.
 - **Rollback:** any approved version can be superseded by its predecessor via a new proposal + approval + export batch (PeopleSoft is re-written to the older pattern; the ledger preserves history).
@@ -290,6 +299,7 @@ After Registrar approval of the chosen option (§11):
 | Projection review | Per-course demand by tier, projected sections, unmet demand; per-course override with reason (§7.4) |
 | Solve management | Submit/cancel jobs, poll progress, best-so-far view (§9.2) |
 | Schedule options & impact | Side-by-side options + impact reports (§9.7); Registrar picks one |
+| Registrar exception editor | Hand-edit section placements for conflicting/exceptional cases the solver can't satisfy (§11.0) |
 | Approval & export | Approve (§11), run export, reconciliation report (§10.2) |
 | Audit ledger | Read-only history (§11) |
 
@@ -313,7 +323,7 @@ Plus: Phase 1 measurement runs (§9.4) record time-to-optimal per dataset/config
 
 These are consciously deferred decisions — to be resolved in deep technical refinement, not silently assumed:
 
-1. **IB API contract per institute** (§5.3): exact endpoints/payloads for R1–R8 and §10 writes; auth; pagination; idempotency semantics; what PeopleSoft actually holds vs. what must live in-app setup (faculty preferences, study plans, CGPA caps).
+1. **IB API contract per institute** (§5.3): exact endpoints/payloads for R1–R8 and §10 writes; auth; pagination; idempotency semantics; what PeopleSoft actually holds vs. what must live in-app setup (faculty preferences, study plans, CGPA caps). **Status:** no live IB sandbox/credentials or real institute term data is available during development (settled) — `FakeIB` is the working adapter, the real `PeopleSoftIB` is written behind the same port and wired in before integration testing, and the §13 acceptance replay runs when the institute provides the dataset.
 2. **Constraint taxonomy freeze** (§8): final hard/soft list, default weights, per-institute configurability UX — workshop with pilot Registrar, UniTime model as reference.
 3. **Time-grid modelling:** slot granularity (e.g. 30/60 min), standard meeting patterns (MWF, Tue/Thu…) vs. free-form, day-pattern drift rule parameters (§4).
 4. **Provisional-phase student modelling** (§9.3): cohort-level clash avoidance before enrollments exist (program-semester cohorts via study plans).
