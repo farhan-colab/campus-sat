@@ -57,25 +57,33 @@ class SetupDraftRow(Base):
     """The single setup draft being edited.
 
     There is exactly one row (id 1); each save replaces its payload and appends
-    an audit entry. Publishing copies it into `SetupVersion`.
+    an audit entry. `snapshot_id` is the snapshot the draft was last validated
+    against, so a later publish keeps checking the same master data.
+    Publishing copies the draft into `SetupVersion`.
     """
 
     __tablename__ = "setup_drafts"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    snapshot_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_by: Mapped[str] = mapped_column(String(128), nullable=False)
 
 
 class SetupVersion(Base):
-    """A published setup version: immutable once written, only ever inserted."""
+    """A published setup version: immutable once written, only ever inserted.
+
+    `snapshot_id` pins the master data the setup was validated against, so a
+    published version can always be traced back to what it was checked with.
+    """
 
     __tablename__ = "setup_versions"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     version: Mapped[int] = mapped_column(unique=True, nullable=False, index=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    snapshot_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     published_by: Mapped[str] = mapped_column(String(128), nullable=False)
 

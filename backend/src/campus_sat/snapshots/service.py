@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from datetime import datetime, timezone
 
 from pydantic import BaseModel, model_serializer
 from sqlalchemy import select
@@ -19,6 +18,7 @@ from campus_sat.audit.ledger import append_audit
 from campus_sat.db.models import Snapshot, SnapshotRow
 from campus_sat.ib.adapter import IBAdapter, SectionKeyReporting, SourceGapReporting
 from campus_sat.rbac.capabilities import Actor
+from campus_sat.timeutil import iso_utc
 
 #: Datasets held in a snapshot, in ingestion order: the term record, the row
 #: lists, then the term's sections.
@@ -171,6 +171,19 @@ def list_snapshots(session: Session) -> list[Snapshot]:
     return list(session.scalars(select(Snapshot).order_by(Snapshot.pulled_at.desc())))
 
 
+def latest_snapshot_for_term(session: Session, term_id: str) -> Snapshot | None:
+    """The most recent snapshot of `term_id`, or None when it was never pulled.
+
+    Callers pin a snapshot per term: a snapshot of another term says nothing
+    about the term being configured.
+    """
+    return session.scalar(
+        select(Snapshot)
+        .where(Snapshot.term_id == term_id)
+        .order_by(Snapshot.pulled_at.desc(), Snapshot.id.desc())
+    )
+
+
 def snapshot_rows(session: Session, snapshot_id: uuid.UUID) -> dict[str, list[dict]]:
     """The persisted normalised rows of a snapshot, per dataset in IB order.
 
@@ -187,18 +200,11 @@ def snapshot_rows(session: Session, snapshot_id: uuid.UUID) -> dict[str, list[di
     return {dataset: rows.get(dataset, []) for dataset in DATASETS}
 
 
-def _iso_utc(value: datetime) -> str:
-    """ISO-8601 in UTC. SQLite drops tzinfo, so naive values are taken as UTC."""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
-
-
 def to_view(session: Session, snapshot: Snapshot) -> SnapshotView:
     return SnapshotView(
         snapshot_id=snapshot.id,
         term_id=snapshot.term_id,
-        pulled_at=_iso_utc(snapshot.pulled_at),
+        pulled_at=iso_utc(snapshot.pulled_at),
         pulled_by=snapshot.pulled_by,
         contents=SnapshotContents(rows=snapshot_rows(session, snapshot.id)),
         source_gaps=snapshot.source_gaps,

@@ -3,6 +3,10 @@
 The draft is the one row being edited; every save is validated first
 (`validate_setup`) and audited. Publishing re-validates, copies the draft into
 an immutable `SetupVersion` and audits it; a version is never updated.
+
+Validation always runs against one pinned snapshot: the one the caller names,
+or the one the draft was last saved against. A snapshot of another term is
+never used, and the published version records the snapshot it was checked with.
 """
 
 from __future__ import annotations
@@ -10,7 +14,6 @@ from __future__ import annotations
 import csv
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -26,6 +29,8 @@ from campus_sat.setup.validation import (
     ValidationError,
     validate_setup,
 )
+from campus_sat.snapshots.service import get_snapshot, latest_snapshot_for_term
+from campus_sat.timeutil import iso_utc
 
 #: The draft is a singleton row: this is its primary key.
 DRAFT_ID = 1
@@ -62,6 +67,7 @@ class ImportResult(BaseModel):
 class SetupVersionView(BaseModel):
     setup_version_id: uuid.UUID
     version: int
+    snapshot_id: uuid.UUID | None
     published_at: str
     published_by: str
     setup: dict
@@ -73,16 +79,27 @@ class PublishResult(BaseModel):
     published_by: str
 
 
-def _iso_utc(value: datetime) -> str:
-    """ISO-8601 in UTC. SQLite drops tzinfo, so naive values are taken as UTC."""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
+def resolve_snapshot(
+    session: Session,
+    *,
+    snapshot_id: uuid.UUID | None = None,
+    term_id: str | None = None,
+    draft: SetupDraftRow | None = None,
+) -> Snapshot | None:
+    """The one snapshot validation runs against, or None before any was pulled.
 
-
-def latest_snapshot(session: Session) -> Snapshot | None:
-    """The most recent snapshot: setup is validated against it when present."""
-    return session.scalar(select(Snapshot).order_by(Snapshot.pulled_at.desc(), Snapshot.id.desc()))
+    An explicitly named snapshot wins, then the configured term's latest
+    snapshot, then the snapshot the draft was last saved against. Never "the
+    latest across all terms": another term's snapshot says nothing about this
+    term's master data. Raises `SnapshotNotFound` for an unknown snapshot id.
+    """
+    if snapshot_id is not None:
+        return get_snapshot(session, snapshot_id)
+    if term_id is not None:
+        return latest_snapshot_for_term(session, term_id)
+    if draft is not None and draft.snapshot_id is not None:
+        return session.get(Snapshot, draft.snapshot_id)
+    return None
 
 
 def prefill(ib: IBAdapter | None, term_id: str | None) -> SetupDraft:
@@ -120,7 +137,11 @@ def save_draft(
     actor: Actor,
     snapshot: Snapshot | None = None,
 ) -> dict:
-    """Validate and store the draft. Raises `SetupRejected` and stores nothing on error."""
+    """Validate and store the draft. Raises `SetupRejected` and stores nothing on error.
+
+    The pinned `snapshot` is stored with the draft, so a later publish validates
+    the same master data even when the caller does not name it again.
+    """
     errors = validate_setup(draft, snapshot)
     if errors:
         raise SetupRejected(errors)
@@ -128,11 +149,15 @@ def save_draft(
     row = get_draft(session)
     before = row.payload if row is not None else None
     after = draft.to_payload()
+    snapshot_id = snapshot.id if snapshot is not None else None
     if row is None:
-        row = SetupDraftRow(id=DRAFT_ID, payload=after, updated_by=actor.actor_id)
+        row = SetupDraftRow(
+            id=DRAFT_ID, payload=after, snapshot_id=snapshot_id, updated_by=actor.actor_id
+        )
         session.add(row)
     else:
         row.payload = after
+        row.snapshot_id = snapshot_id
         row.updated_by = actor.actor_id
 
     append_audit(
@@ -157,7 +182,8 @@ def publish_setup(
     """Freeze `draft` into a new immutable `SetupVersion` and audit it.
 
     `draft=None` publishes the stored draft (what the API does); a caller that
-    already holds the draft passes it directly.
+    already holds the draft passes it directly. The version records the pinned
+    `snapshot` it was validated against.
     """
     if draft is None:
         row = get_draft(session)
@@ -174,6 +200,7 @@ def publish_setup(
         id=uuid.uuid4(),
         version=(latest.version + 1) if latest else 1,
         payload=draft.to_payload(),
+        snapshot_id=snapshot.id if snapshot is not None else None,
         published_by=actor.actor_id,
     )
     session.add(version)
@@ -186,7 +213,10 @@ def publish_setup(
         entity="setup_version",
         entity_id=str(version.id),
         before=None,
-        after=version.payload,
+        after={
+            **version.payload,
+            "snapshot_id": str(version.snapshot_id) if version.snapshot_id else None,
+        },
     )
     session.commit()
     return version
@@ -300,7 +330,8 @@ def to_version_view(version: SetupVersion) -> SetupVersionView:
     return SetupVersionView(
         setup_version_id=version.id,
         version=version.version,
-        published_at=_iso_utc(version.published_at),
+        snapshot_id=version.snapshot_id,
+        published_at=iso_utc(version.published_at),
         published_by=version.published_by,
         setup=version.payload,
     )
@@ -309,6 +340,6 @@ def to_version_view(version: SetupVersion) -> SetupVersionView:
 def to_publish_result(version: SetupVersion) -> PublishResult:
     return PublishResult(
         setup_version_id=version.id,
-        published_at=_iso_utc(version.published_at),
+        published_at=iso_utc(version.published_at),
         published_by=version.published_by,
     )

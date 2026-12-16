@@ -156,6 +156,18 @@ def _validate_partitions(partitions: Partitions, master: MasterData) -> list[Val
                     )
                 )
 
+    # `building_campuses` values are not checked: the snapshot holds no campus
+    # dataset, so a campus id has nothing to be validated against (yet).
+    for building, program_ids in sorted(partitions.building_programs.items()):
+        for program_id in sorted(program_ids):
+            if master.known and program_id not in master.programs:
+                errors.append(
+                    ValidationError(
+                        path=f"partitions.building_programs.{building}",
+                        reason=f"unknown program {program_id!r}: no such program in the snapshot",
+                    )
+                )
+
     for room_id, course_types in sorted(partitions.room_course_types.items()):
         path = f"partitions.room_course_types.{room_id}"
         if not room_id.strip():

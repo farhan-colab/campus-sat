@@ -1,4 +1,9 @@
-"""Setup master data endpoints: draft read/write, publish and CSV import."""
+"""Setup master data endpoints: draft read/write, publish and CSV import.
+
+Every write names the term (or snapshot) being configured, so validation runs
+against that term's snapshot; the snapshot id is recorded on the draft and on
+every published version.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from campus_sat.api.deps import ActorDep, IBDep, SessionDep
+from campus_sat.db.models import SetupDraftRow
 from campus_sat.rbac.capabilities import Capability, require_capability
 from campus_sat.setup.service import (
     DraftNotFound,
@@ -21,14 +27,15 @@ from campus_sat.setup.service import (
     get_draft,
     get_setup_version,
     import_csv,
-    latest_snapshot,
     prefill,
     publish_setup,
+    resolve_snapshot,
     save_draft,
     to_publish_result,
     to_version_view,
 )
 from campus_sat.setup.validation import SetupDraft
+from campus_sat.snapshots.service import Snapshot, SnapshotNotFound
 
 router = APIRouter(prefix="/api/setup", tags=["setup"])
 
@@ -56,6 +63,19 @@ def _unreadable(exc: ValidationError) -> JSONResponse:
     )
 
 
+def _pinned(
+    session: SessionDep,
+    snapshot_id: uuid.UUID | None,
+    term_id: str | None,
+    draft: SetupDraftRow | None = None,
+) -> Snapshot | None:
+    """The snapshot the caller named (or the term's), or a 404 for an unknown one."""
+    try:
+        return resolve_snapshot(session, snapshot_id=snapshot_id, term_id=term_id, draft=draft)
+    except SnapshotNotFound as exc:
+        raise HTTPException(status_code=404, detail=f"unknown snapshot {snapshot_id}") from exc
+
+
 @router.get("/draft")
 def read_draft(
     session: SessionDep,
@@ -71,25 +91,49 @@ def read_draft(
 
 
 @router.put("/draft", response_model=None)
-def write_draft(body: dict, session: SessionDep, actor: ActorDep) -> dict | JSONResponse:
-    """Validate and store the whole draft; nothing is saved when it is invalid."""
+def write_draft(
+    body: dict,
+    session: SessionDep,
+    actor: ActorDep,
+    term_id: str | None = None,
+    snapshot_id: uuid.UUID | None = None,
+) -> dict | JSONResponse:
+    """Validate and store the whole draft; nothing is saved when it is invalid.
+
+    Validation is pinned to `snapshot_id`, else the latest snapshot of
+    `term_id`, else the snapshot the draft was last saved against.
+    """
     require_capability(actor, Capability.SETUP_EDIT)
     try:
         draft = SetupDraft.from_payload(body)
     except ValidationError as exc:
         return _unreadable(exc)
+    snapshot = _pinned(session, snapshot_id, term_id, draft=get_draft(session))
     try:
-        return save_draft(session, draft, actor, latest_snapshot(session))
+        return save_draft(session, draft, actor, snapshot)
     except SetupRejected as exc:
         return _rejected(exc)
 
 
 @router.post("/publish", response_model=PublishResult, status_code=status.HTTP_201_CREATED)
-def publish(session: SessionDep, actor: ActorDep) -> PublishResult | JSONResponse:
-    """Freeze the draft into a new immutable setup version."""
+def publish(
+    session: SessionDep,
+    actor: ActorDep,
+    term_id: str | None = None,
+    snapshot_id: uuid.UUID | None = None,
+) -> PublishResult | JSONResponse:
+    """Freeze the draft into a new immutable setup version.
+
+    The version records the snapshot it was validated against: `snapshot_id`,
+    else the latest snapshot of `term_id`, else the draft's own snapshot.
+    """
     require_capability(actor, Capability.SETUP_EDIT)
+    row = get_draft(session)
+    if row is None:
+        raise HTTPException(status_code=404, detail="no setup draft to publish")
+    snapshot = _pinned(session, snapshot_id, term_id, draft=row)
     try:
-        version = publish_setup(session, None, actor, latest_snapshot(session))
+        version = publish_setup(session, None, actor, snapshot)
     except DraftNotFound as exc:
         raise HTTPException(status_code=404, detail="no setup draft to publish") from exc
     except SetupRejected as exc:
@@ -113,8 +157,11 @@ def import_setup(
     session: SessionDep,
     actor: ActorDep,
     csv: UploadFile = File(..., description="Setup rows: room,course_type"),
+    term_id: str | None = None,
+    snapshot_id: uuid.UUID | None = None,
 ) -> ImportResult:
     """Load the valid rows of a CSV; report every rejected row with its reason."""
     require_capability(actor, Capability.SETUP_EDIT)
     text = csv.file.read().decode("utf-8-sig")
-    return import_csv(session, text, actor, latest_snapshot(session))
+    snapshot = _pinned(session, snapshot_id, term_id)
+    return import_csv(session, text, actor, snapshot)
