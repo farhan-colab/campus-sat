@@ -140,6 +140,23 @@ def create_projection(client, registrar, term_id, snapshot_id, setup_version_id)
     return resp.json()
 
 
+def publish_setup_with_faculty(client, registrar, snapshot, faculty: list[dict]) -> dict:
+    """Publish a setup version whose faculty rules are `faculty`, for this term.
+
+    Everything else in the draft stays as `solve_setup_payload()` has it, so two
+    published setups differ only in the Registrar's faculty rules.
+    """
+    payload = {**solve_setup_payload(), "faculty": faculty}
+    params = {"term_id": snapshot["term_id"]}
+    stored = client.put(
+        "/api/setup/draft", json=payload, params=params, headers=registrar.headers
+    )
+    assert stored.status_code == 200, stored.text
+    published = client.post("/api/setup/publish", params=params, headers=registrar.headers)
+    assert published.status_code == 201, published.text
+    return published.json()
+
+
 @pytest.fixture()
 def projection(client, registrar, snapshot, setup) -> dict:
     return create_projection(
@@ -368,6 +385,112 @@ def test_solve_uses_the_pinned_projection_section_counts(
     assert set(view["best_so_far"]) == {"CS101-01", "CS101-02", "CS101-03", "MATH101-01"}
 
 
+# --- the pinned setup version is the Registrar's faculty rules ------------------
+
+
+def test_solve_honours_the_pinned_setup_faculty_qualifications(
+    client, registrar, snapshot, run_worker_once
+):
+    """A setup saying only F2 may teach CS101 beats the snapshot's IB roster.
+
+    The snapshot's IB faculty dataset qualifies F1 for both CS101 and MATH101
+    and F2 for CS101; the Registrar published a setup that leaves F1 qualified
+    for MATH101 only. The solve must staff CS101-01 with F2, who the setup says
+    is the only qualified instructor, not with F1.
+    """
+    published = publish_setup_with_faculty(
+        client,
+        registrar,
+        snapshot,
+        [
+            {"id": "F1", "courses": ["MATH101"], "contact_hour_limit": 12},
+            {"id": "F2", "courses": ["CS101"], "contact_hour_limit": 12},
+            {"id": "F3", "courses": ["MATH101"], "contact_hour_limit": 12},
+        ],
+    )
+    projection = create_projection(
+        client, registrar, TERM_ID, snapshot["snapshot_id"], published["setup_version_id"]
+    )
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    view = run_and_poll(client, run_worker_once, job_id)
+
+    assert view["status"] == "FEASIBLE"
+    assert view["pinned"]["setup_version_id"] == published["setup_version_id"]
+    assert view["best_so_far"]["CS101-01"]["faculty_id"] == "F2"
+    assert view["best_so_far"]["MATH101-01"]["faculty_id"] in {"F1", "F3"}
+
+
+def test_solve_honours_the_pinned_setup_contact_hour_limits(
+    client, registrar, snapshot, run_worker_once
+):
+    """A setup allowing zero contact hours makes every placement an overload.
+
+    The snapshot's IB faculty dataset gives every member a limit of 12 hours,
+    under which a two-section term carries no overload at all. The Registrar's
+    pinned setup allows 0, so each taught hour must be flagged as an overload.
+    """
+    published = publish_setup_with_faculty(
+        client,
+        registrar,
+        snapshot,
+        [
+            {"id": "F1", "courses": ["CS101", "MATH101"], "contact_hour_limit": 0},
+            {"id": "F2", "courses": ["CS101"], "contact_hour_limit": 0},
+            {"id": "F3", "courses": ["MATH101"], "contact_hour_limit": 0},
+        ],
+    )
+    projection = create_projection(
+        client, registrar, TERM_ID, snapshot["snapshot_id"], published["setup_version_id"]
+    )
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    view = run_and_poll(client, run_worker_once, job_id)
+
+    assert view["status"] == "FEASIBLE"
+    overloads = view["metrics"]["overloads"]
+    assert overloads, "a zero contact-hour limit makes every taught hour an overload"
+    assert all(overload["excess_hours"] == 1.0 for overload in overloads)
+    assert {overload["faculty_id"] for overload in overloads} <= {"F1", "F2", "F3"}
+    assert view["metrics"]["soft_penalty"] >= 1000.0 * len(overloads)
+
+
+def test_a_faculty_member_absent_from_the_setup_falls_back_to_the_snapshot(
+    client, registrar, snapshot, run_worker_once
+):
+    """Only the faculty the setup names take its rules; the rest stay IB's.
+
+    The setup names F1 and F2 (both CS101 only) and is silent about F3, so the
+    projection leaves MATH101 unstaffed. With one MATH101 section pinned by the
+    Registrar, the solve can only staff it from the snapshot's IB roster, where
+    F3 is qualified for MATH101: a setup that dropped F3 entirely would be
+    infeasible.
+    """
+    published = publish_setup_with_faculty(
+        client,
+        registrar,
+        snapshot,
+        [
+            {"id": "F1", "courses": ["CS101"], "contact_hour_limit": 12},
+            {"id": "F2", "courses": ["CS101"], "contact_hour_limit": 12},
+        ],
+    )
+    projection = create_projection(
+        client, registrar, TERM_ID, snapshot["snapshot_id"], published["setup_version_id"]
+    )
+    override = client.post(
+        f"/api/projections/{projection['projection_version_id']}/overrides",
+        json={"course_id": "MATH101", "sections": 1, "reason": "Registrar pinned a section"},
+        headers=registrar.headers,
+    )
+    assert override.status_code == 201, override.text
+
+    job_id = submit(client, registrar, override.json()["projection_version_id_new"])
+    view = run_and_poll(client, run_worker_once, job_id)
+
+    assert view["status"] == "FEASIBLE"
+    assert view["best_so_far"]["MATH101-01"]["faculty_id"] == "F3"
+    assert view["best_so_far"]["CS101-01"]["faculty_id"] in {"F1", "F2"}
+
+
 def test_worker_runs_one_job_per_call_oldest_first(
     client, registrar, snapshot, setup, projection, run_worker_once
 ):
@@ -459,6 +582,51 @@ def test_running_job_cancelled_while_solving_ends_cancelled_without_a_result(
     assert view["metrics"] is None
     assert view["diagnostic"] is None
     assert SolveJobStatus(view["status"]) == SolveJobStatus.CANCELLED
+
+
+# --- a pending cancellation is visible before the run ends ----------------------
+
+
+def test_a_pending_cancellation_is_visible_while_the_job_is_running(
+    client, registrar, snapshot, setup, projection, run_worker_once, monkeypatch
+):
+    """Cancelling a RUNNING job is a request, and the client can see that it landed.
+
+    The job stays RUNNING until the worker finishes, but a subsequent GET (and
+    the cancel response itself) must report `cancel_requested == True`, so a
+    poller can tell a pending cancellation from a job nobody cancelled.
+    """
+    from campus_sat.solver import job_runner
+
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    assert poll(client, job_id)["cancel_requested"] is False
+
+    real_solve = job_runner.solve
+    seen: dict = {}
+
+    def solve_then_cancel(inp):
+        output = real_solve(inp)
+        # The claim is committed before the solve, so the job is RUNNING while
+        # CP-SAT works and the cancel is a request, not a state change.
+        seen["before"] = poll(client, job_id)
+        response = client.post(f"/api/solves/{job_id}/cancel", headers=registrar.headers)
+        seen["cancel_code"] = response.status_code
+        seen["cancel_body"] = response.json()
+        seen["after"] = poll(client, job_id)
+        return output
+
+    monkeypatch.setattr(job_runner, "solve", solve_then_cancel)
+    run_worker_once()
+
+    assert seen["before"]["status"] == "RUNNING"
+    assert seen["before"]["cancel_requested"] is False
+    assert seen["cancel_code"] == 200
+    assert seen["cancel_body"]["status"] == "RUNNING"
+    assert seen["cancel_body"]["cancel_requested"] is True
+    assert seen["after"]["status"] == "RUNNING"
+    assert seen["after"]["cancel_requested"] is True
+    # Once the solver returns, the runner honours the pending cancellation.
+    assert poll(client, job_id)["status"] == "CANCELLED"
 
 
 # --- cancellation rules ---------------------------------------------------------

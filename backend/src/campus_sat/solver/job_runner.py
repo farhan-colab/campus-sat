@@ -20,9 +20,15 @@ Mapping from the pinned inputs to `SolveInput` (`build_solve_input`):
   projection's per-course section capacity assumption (`assumptions.
   section_capacity[course_id].value`), so a section is placed in a room sized
   for the seats the projection budgeted for it.
-- **Rooms and faculty** come from the pinned snapshot's `rooms` and `faculty`
-  datasets (never live IB, never a later snapshot). IB publishes no faculty
-  availability or day preferences, so those stay empty.
+- **Rooms** come from the pinned snapshot's `rooms` dataset (never live IB,
+  never a later snapshot).
+- **Faculty** rules come from the pinned setup version's `faculty` payload: the
+  Registrar publishes each member's `courses` (qualifications) and
+  `contact_hour_limit`, and a schedule must follow them. Members the setup does
+  not name, and the roster order, come from the snapshot's IB `faculty`
+  dataset (`FacultyDTO`), so a faculty member the Registrar never listed is not
+  silently dropped from the input. IB publishes no faculty availability or day
+  preferences, so those stay empty.
 - **Term grid**: IB publishes no weekly grid, so the documented Phase 1 default
   is `DEFAULT_TEACHING_DAYS` x `DEFAULT_SLOTS_PER_DAY_MINUTES`, with no
   holidays. (A configurable grid arrives with the constraint configuration.)
@@ -40,11 +46,12 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from campus_sat.audit.ledger import append_audit
-from campus_sat.db.models import ProjectionVersion, Snapshot, utcnow
+from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot, utcnow
 from campus_sat.ib.contracts import FacultyDTO, RoomDTO
 from campus_sat.projection.engine import get_projection_version
 from campus_sat.rbac.capabilities import Actor
 from campus_sat.setup.service import get_setup_version
+from campus_sat.setup.validation import FacultySetup
 from campus_sat.snapshots.service import get_snapshot
 from campus_sat.solver.job_models import (
     TERMINAL_STATUSES,
@@ -199,8 +206,8 @@ def run_next_job(session: Session) -> None:
         if job.cancel_requested:
             _finish_cancelled(session, job, runtime_seconds=None)
             return
-        snapshot, projection = _pinned_inputs(session, job)
-        solve_input = build_solve_input(snapshot, projection)
+        snapshot, projection, setup = _pinned_inputs(session, job)
+        solve_input = build_solve_input(snapshot, projection, setup)
         output = solve(solve_input)
 
         # Re-read the flag: a cancellation may have arrived while solving.
@@ -239,28 +246,71 @@ def _claim_next_job(session: Session) -> SolveJob | None:
         # Another worker claimed it between the read and the update: try again.
 
 
-def _pinned_inputs(session: Session, job: SolveJob) -> tuple[Snapshot, ProjectionVersion]:
-    """The pinned snapshot and projection, with the pinned setup version verified.
+def _pinned_inputs(
+    session: Session, job: SolveJob
+) -> tuple[Snapshot, ProjectionVersion, SetupVersion]:
+    """The pinned snapshot, projection and setup version the job may read.
 
-    The setup version is not read by `build_solve_input` (Phase 1 schedules
-    from the snapshot's rooms and faculty), but it is pinned: a job whose setup
-    version is gone cannot run and fails loudly here.
+    All three are pinned and all three are read: the projection fixes which
+    sections exist, the setup version carries the Registrar's faculty rules
+    (qualifications and contact-hour limits) and the snapshot carries the rooms
+    and the IB faculty roster. A pinned row that is gone cannot run and fails
+    loudly here rather than solving against other data.
     """
     snapshot = get_snapshot(session, job.snapshot_id)
-    get_setup_version(session, job.setup_version_id)
+    setup = get_setup_version(session, job.setup_version_id)
     projection = get_projection_version(session, job.projection_version_id)
-    return snapshot, projection
+    return snapshot, projection, setup
 
 
 # --- mapping pinned rows to the kernel's input ----------------------------------
 
 
-def build_solve_input(snapshot: Snapshot, projection: ProjectionVersion) -> SolveInput:
-    """The kernel input for one pinned projection of one pinned snapshot.
+def _faculty(payloads: dict, setup: SetupVersion) -> list[Faculty]:
+    """The faculty input: the Registrar's published setup rules over IB's roster.
+
+    The pinned setup version owns each member's qualification list and
+    contact-hour limit: they are Registrar-edited master data, not IB's. The
+    snapshot's `FacultyDTO` rows supply only the members the setup does not name
+    (with IB's qualification and limit), so nobody IB knows is silently dropped.
+    """
+    members: list[Faculty] = []
+    seen: set[str] = set()
+    for row in (setup.payload or {}).get("faculty") or []:
+        entry = FacultySetup.model_validate(row)
+        if entry.id in seen:
+            continue
+        seen.add(entry.id)
+        members.append(
+            Faculty(
+                faculty_id=entry.id,
+                qualified_courses=list(entry.courses),
+                contact_hour_limit=entry.contact_hour_limit,
+            )
+        )
+    for dto in (FacultyDTO.model_validate(row) for row in payloads.get("faculty") or []):
+        if dto.faculty_id in seen:
+            continue
+        seen.add(dto.faculty_id)
+        members.append(
+            Faculty(
+                faculty_id=dto.faculty_id,
+                qualified_courses=list(dto.qualified_courses),
+                contact_hour_limit=dto.contact_hour_limit,
+            )
+        )
+    return members
+
+
+def build_solve_input(
+    snapshot: Snapshot, projection: ProjectionVersion, setup: SetupVersion
+) -> SolveInput:
+    """The kernel input for one pinned projection, snapshot and setup version.
 
     Deterministic and documented in the module docstring: sections from the
-    projection's per-course counts, rooms/faculty from the snapshot rows, and
-    the default weekly grid. No IB call and no later version is read.
+    projection's per-course counts, rooms from the snapshot rows, faculty rules
+    from the setup version, and the default weekly grid. No IB call and no later
+    version is read.
     """
     payloads = snapshot.raw_payloads or {}
     rooms = [
@@ -271,14 +321,7 @@ def build_solve_input(snapshot: Snapshot, projection: ProjectionVersion) -> Solv
         )
         for dto in (RoomDTO.model_validate(row) for row in payloads.get("rooms") or [])
     ]
-    faculty = [
-        Faculty(
-            faculty_id=dto.faculty_id,
-            qualified_courses=list(dto.qualified_courses),
-            contact_hour_limit=dto.contact_hour_limit,
-        )
-        for dto in (FacultyDTO.model_validate(row) for row in payloads.get("faculty") or [])
-    ]
+    faculty = _faculty(payloads, setup)
 
     payload = projection.payload or {}
     capacities = (payload.get("assumptions") or {}).get("section_capacity") or {}

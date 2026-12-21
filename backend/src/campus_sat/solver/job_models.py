@@ -148,6 +148,10 @@ class SolveJobView(BaseModel):
     job_id: uuid.UUID
     term_id: str
     status: SolveJobStatus
+    #: True once a cancellation has been requested. A RUNNING job stays RUNNING
+    #: until the worker finishes and records CANCELLED, so this is how a poller
+    #: sees a pending cancellation; a QUEUED job cancelled is already CANCELLED.
+    cancel_requested: bool
     pinned: PinnedVersions
     best_so_far: dict[str, Placement] | None = None
     metrics: SolveMetrics | None = None
@@ -165,6 +169,7 @@ def to_view(job: SolveJob) -> SolveJobView:
         job_id=job.id,
         term_id=job.term_id,
         status=SolveJobStatus(job.status),
+        cancel_requested=bool(job.cancel_requested),
         pinned=PinnedVersions(
             snapshot_id=job.snapshot_id,
             setup_version_id=job.setup_version_id,
