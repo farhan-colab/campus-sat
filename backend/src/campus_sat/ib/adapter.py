@@ -70,3 +70,18 @@ class SectionKeyReporting(Protocol):
     """
 
     def section_keys(self, term_id: str) -> list[SectionKey]: ...
+
+
+@runtime_checkable
+class SectionDeletion(Protocol):
+    """Optional adapter capability: removes section records PeopleSoft holds.
+
+    The core port only upserts (`write_sections`). An adapter that can remove a
+    provisional section implements this so export can delete a stale section
+    that holds no enrollments; a section holding enrollments is never removed
+    by export (it is recorded as pending removal for the Registrar).
+    """
+
+    def delete_sections(
+        self, term_id: str, keys: list[SectionKey]
+    ) -> list[SectionWriteResultDTO]: ...

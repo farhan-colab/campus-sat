@@ -58,10 +58,29 @@ class TermFixture:
 
 
 class FakeIB:
-    """`IBAdapter` over an in-memory `TermFixture`."""
+    """`IBAdapter` over an in-memory `TermFixture`.
+
+    Test-injection hooks (tests only; no institute logic lives here):
+
+    - `fail_keys`: `write_sections` returns a failed result for those keys and
+      leaves the fixture untouched;
+    - `diverge_keys`: `read_sections` returns a record that differs from what
+      the fixture holds (so pre-export re-validation sees a divergence);
+    - `sections_with_enrollments`: `read_sections` reports these sections as
+      holding enrollments even when the fixture says 0;
+    - `writes`: every `SectionWriteDTO` written through this adapter, in call
+      order (failed attempts included);
+    - `write_count_for(version)`: how many recorded writes targeted a schedule
+      version's sections (a schedule version exposes `.sections` as a mapping
+      keyed by `SectionKey`).
+    """
 
     def __init__(self, seed: TermFixture) -> None:
         self.seed = seed
+        self.fail_keys: set[SectionKey] = set()
+        self.diverge_keys: set[SectionKey] = set()
+        self.sections_with_enrollments: set[SectionKey] = set()
+        self.writes: list[SectionWriteDTO] = []
 
     def _check_term(self, term_id: str) -> None:
         if term_id != self.seed.term_id:
@@ -116,7 +135,24 @@ class FakeIB:
         self, term_id: str, keys: list[SectionKey]
     ) -> dict[SectionKey, SectionRecordDTO]:
         self._check_term(term_id)
-        return {key: self.seed.sections[key] for key in keys if key in self.seed.sections}
+        records: dict[SectionKey, SectionRecordDTO] = {}
+        for key in keys:
+            record = self.seed.sections.get(key)
+            if record is None:
+                continue
+            if key in self.diverge_keys:
+                # Differs from the fixture (the snapshot expectation) in a field
+                # the schedule writes, so re-validation sees the divergence.
+                record = record.model_copy(
+                    update={
+                        "capacity": record.capacity + 1000,
+                        "meeting_times": ["DIVERGED"],
+                    }
+                )
+            if key in self.sections_with_enrollments:
+                record = record.model_copy(update={"enrolled": max(record.enrolled, 1)})
+            records[key] = record
+        return records
 
     def write_sections(
         self, term_id: str, writes: list[SectionWriteDTO]
@@ -124,6 +160,14 @@ class FakeIB:
         self._check_term(term_id)
         results: list[SectionWriteResultDTO] = []
         for write in writes:
+            self.writes.append(write)
+            if write.key in self.fail_keys:
+                results.append(
+                    SectionWriteResultDTO(
+                        key=write.key, status="ERROR", message="injected write failure"
+                    )
+                )
+                continue
             existing = self.seed.sections.get(write.key)
             self.seed.sections[write.key] = SectionRecordDTO(
                 key=write.key,
@@ -135,3 +179,29 @@ class FakeIB:
             )
             results.append(SectionWriteResultDTO(key=write.key, status="OK"))
         return results
+
+    def delete_sections(
+        self, term_id: str, keys: list[SectionKey]
+    ) -> list[SectionWriteResultDTO]:
+        """Remove sections from the fixture; an enrollment-bearing section stays."""
+        self._check_term(term_id)
+        results: list[SectionWriteResultDTO] = []
+        for key in keys:
+            record = self.seed.sections.get(key)
+            if record is not None and (
+                record.enrolled > 0 or key in self.sections_with_enrollments
+            ):
+                results.append(
+                    SectionWriteResultDTO(
+                        key=key, status="ERROR", message="section holds enrollments"
+                    )
+                )
+                continue
+            self.seed.sections.pop(key, None)
+            results.append(SectionWriteResultDTO(key=key, status="OK"))
+        return results
+
+    def write_count_for(self, schedule_version) -> int:
+        """How many recorded writes targeted a schedule version's sections."""
+        keys = set(schedule_version.sections)
+        return sum(1 for write in self.writes if write.key in keys)
