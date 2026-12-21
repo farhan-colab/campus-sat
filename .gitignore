@@ -23,6 +23,9 @@ coverage/
 .scratch/
 .superpowers/
 
+# Local SQLite scratch databases
+*.db
+
 # Build / tooling
 *.log
 .DS_Store
