@@ -328,6 +328,91 @@ def create_unapproved_proposal(
         return proposal.id
 
 
+class _DelegatingIB:
+    """FakeIB behind the core `IBAdapter` port and `SectionDeletion` only.
+
+    It deliberately implements no `SectionKeyReporting`: export has to fall
+    back to the pinned snapshot's keys for what PeopleSoft holds.
+    """
+
+    def __init__(self, inner: FakeIB) -> None:
+        self.inner = inner
+        self.deletion_requests: list[SectionKey] = []
+
+    def fetch_term(self, term_id: str):
+        return self.inner.fetch_term(term_id)
+
+    def fetch_students(self, term_id: str):
+        return self.inner.fetch_students(term_id)
+
+    def fetch_programs(self, term_id: str):
+        return self.inner.fetch_programs(term_id)
+
+    def fetch_course_offerings(self, term_id: str):
+        return self.inner.fetch_course_offerings(term_id)
+
+    def fetch_rooms(self, term_id: str):
+        return self.inner.fetch_rooms(term_id)
+
+    def fetch_enrollments(self, term_id: str):
+        return self.inner.fetch_enrollments(term_id)
+
+    def fetch_faculty(self, term_id: str):
+        return self.inner.fetch_faculty(term_id)
+
+    def fetch_requirement_progress(self, term_id: str):
+        return self.inner.fetch_requirement_progress(term_id)
+
+    def read_sections(self, term_id: str, keys: list[SectionKey]):
+        return self.inner.read_sections(term_id, keys)
+
+    def write_sections(self, term_id: str, writes: list[SectionWriteDTO]):
+        return self.inner.write_sections(term_id, writes)
+
+    def delete_sections(self, term_id: str, keys: list[SectionKey]):
+        self.deletion_requests.extend(keys)
+        return self.inner.delete_sections(term_id, keys)
+
+
+class _AdapterWithAnUnreadSection(_DelegatingIB):
+    """An adapter whose section listing names a section its read omits.
+
+    `section_keys` and `read_sections` are two calls and can disagree: the
+    listed section cannot be confirmed enrollment-free.
+    """
+
+    def __init__(self, inner: FakeIB, unread: SectionKey) -> None:
+        super().__init__(inner)
+        self.unread = unread
+
+    def section_keys(self, term_id: str) -> list[SectionKey]:
+        return [*self.inner.section_keys(term_id), self.unread]
+
+    def read_sections(self, term_id: str, keys: list[SectionKey]):
+        records = self.inner.read_sections(term_id, keys)
+        records.pop(self.unread, None)
+        return records
+
+
+def export_via(ib, session_factory, actors, registrar: Actor, version) -> dict:
+    """POST one export batch through an app wired to another adapter."""
+    from fastapi.testclient import TestClient
+
+    from campus_sat.export.reconciliation import parse_section_ref
+    from campus_sat.main import create_app
+
+    app = create_app(ib=ib, session_factory=session_factory, actors=actors)
+    resp = TestClient(app).post(
+        f"/api/schedule-versions/{version.id}/exports", headers=registrar.headers
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    body["outcomes"] = {
+        parse_section_ref(ref): outcome for ref, outcome in body["outcomes"].items()
+    }
+    return body
+
+
 # --- the brief's lifecycle tests ------------------------------------------------
 
 
@@ -524,6 +609,37 @@ def test_an_enrolled_section_pending_removal_is_left_untouched(
     assert batch["outcomes"][stale] == "PENDING_REMOVAL"
     assert stale in fake_ib.seed.sections
     assert all(write.key != stale for write in fake_ib.writes)
+
+
+def test_a_stale_section_that_was_not_read_is_never_deleted(
+    registrar, approved_version, fake_ib, session_factory, actors
+):
+    from campus_sat.export.reconciliation import section_ref
+
+    unread = section_key(TERM_ID, "PHYS-101", "001")
+    adapter = _AdapterWithAnUnreadSection(fake_ib, unread)
+    batch = export_via(adapter, session_factory, actors, registrar, approved_version)
+    assert batch["outcomes"][unread] == "FAILED"
+    assert "cannot confirm" in batch["reasons"][section_ref(unread)]
+    assert adapter.deletion_requests == []
+
+
+def test_a_removal_is_idempotent_without_section_key_reporting(
+    registrar, approved_version_without_math003, fake_ib, session_factory, actors
+):
+    stale = section_key(TERM_ID, "MATH-101", "003")
+    version = approved_version_without_math003
+    adapter = _DelegatingIB(fake_ib)
+
+    first = export_via(adapter, session_factory, actors, registrar, version)
+    assert first["outcomes"][stale] == "APPLIED"
+    assert adapter.deletion_requests == [stale]
+    assert stale not in fake_ib.seed.sections
+
+    second = export_via(adapter, session_factory, actors, registrar, version)
+    assert all(o == "ALREADY_APPLIED" for o in second["outcomes"].values())
+    assert fake_ib.write_count_for(version) == len(version.sections)
+    assert adapter.deletion_requests == [stale]  # the removal is not repeated
 
 
 # --- sections PeopleSoft does not hold yet --------------------------------------

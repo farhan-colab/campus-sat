@@ -23,7 +23,9 @@ and returns a persisted `ExportBatch` with one outcome per touched section:
 4. **Removals.** A section PeopleSoft holds but the version omits is never
    auto-deleted when it holds enrollments: it is `PENDING_REMOVAL`, left in
    place for the Registrar. A stale section with no enrollments is removed (when
-   the adapter supports `SectionDeletion`) and recorded `APPLIED`.
+   the adapter supports `SectionDeletion`) and recorded `APPLIED`. A stale
+   section whose record could not be read is `FAILED`, never assumed
+   enrollment-free.
 
 Every batch and every transition is audited (`PROPOSAL_CREATED`,
 `PROPOSAL_APPROVED`, `EXPORT_RUN`).
@@ -32,6 +34,9 @@ Every batch and every transition is audited (`PROPOSAL_CREATED`,
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
+from functools import partial
+from typing import TypeVar
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -70,6 +75,9 @@ from campus_sat.snapshots.service import get_snapshot
 
 #: The IB result status that means the write (or removal) took effect.
 IB_OK = "OK"
+
+#: One item of an adapter batch call (a section to write, or a key to remove).
+_Item = TypeVar("_Item")
 
 
 class ExportRequiresApproval(ValueError):
@@ -255,7 +263,9 @@ def export_schedule(
         desired[key] for key in touched if key in desired and key not in applied_before
     ]
     if to_write:
-        for write, result in _write_sections(ib, term_id, to_write):
+        for write, result in _adapter_results(
+            partial(ib.write_sections, term_id), to_write, lambda write: write.key
+        ):
             if result.status == IB_OK:
                 outcomes[write.key] = Outcome.APPLIED
             else:
@@ -267,17 +277,31 @@ def export_schedule(
     to_delete: list[SectionKey] = []
     for key in stale:
         record = current.get(key)
-        enrolled = record.enrolled if record is not None else 0
-        if enrolled > 0:
+        if record is None:
+            if key in applied_before:
+                outcomes[key] = Outcome.ALREADY_APPLIED
+                reasons[key] = "already removed by an earlier batch of this version"
+            else:
+                # Never assume an unread section is enrollment-free: deleting it
+                # is irreversible, so it is reported for the Registrar instead.
+                outcomes[key] = Outcome.FAILED
+                reasons[key] = (
+                    "record not read: cannot confirm the section holds no enrollments"
+                )
+            continue
+        if record.enrolled > 0:
             outcomes[key] = Outcome.PENDING_REMOVAL
             reasons[key] = (
-                f"section holds {enrolled} enrollments: removal needs a Registrar decision"
+                f"section holds {record.enrolled} enrollments: "
+                "removal needs a Registrar decision"
             )
         else:
             to_delete.append(key)
     if to_delete:
         if isinstance(ib, SectionDeletion):
-            for key, result in _delete_sections(ib, term_id, to_delete):
+            for key, result in _adapter_results(
+                partial(ib.delete_sections, term_id), to_delete, _same_key
+            ):
                 if result.status == IB_OK:
                     outcomes[key] = Outcome.APPLIED
                     reasons[key] = "removed: absent from this version, holds no enrollments"
@@ -395,7 +419,11 @@ def _matches_write(record: SectionRecordDTO | None, write: SectionWriteDTO) -> b
 
 
 def _applied_keys(session: Session, schedule_version_id: uuid.UUID) -> set[SectionKey]:
-    """Sections an earlier batch of this schedule version already applied."""
+    """Sections an earlier batch of this schedule version already applied.
+
+    Both writes and removals count: a stale section an earlier batch removed must
+    not be re-validated as if the snapshot still expected it to be there.
+    """
     batches = session.scalars(
         select(ExportBatch).where(ExportBatch.schedule_version_id == schedule_version_id)
     )
@@ -418,7 +446,9 @@ def _divergence(
 
     A section this version already applied is expected to hold the applied
     values; every other touched section is expected to still match the pinned
-    snapshot (or still be absent, as the snapshot says).
+    snapshot (or still be absent, as the snapshot says). A stale section this
+    version already removed is expected to be absent: its own removal is what
+    is being observed, not divergence.
     """
     divergent: dict[SectionKey, str] = {}
     for key in touched:
@@ -431,6 +461,8 @@ def _divergence(
                     )
             elif not _unchanged(record, expected.get(key)):
                 divergent[key] = "PeopleSoft differs from the pinned snapshot"
+        elif key in applied_before and record is None:
+            continue
         elif not _unchanged(record, expected.get(key)):
             divergent[key] = (
                 "PeopleSoft section absent from this schedule differs from the pinned snapshot"
@@ -438,52 +470,39 @@ def _divergence(
     return divergent
 
 
-def _write_sections(
-    ib: IBAdapter, term_id: str, writes: list[SectionWriteDTO]
-) -> list[tuple[SectionWriteDTO, SectionWriteResultDTO]]:
-    """Write every pending section once; an adapter error fails those writes."""
+def _same_key(key: SectionKey) -> SectionKey:
+    return key
+
+
+def _adapter_results(
+    call: Callable[[list[_Item]], list[SectionWriteResultDTO]],
+    items: list[_Item],
+    key_of: Callable[[_Item], SectionKey],
+) -> list[tuple[_Item, SectionWriteResultDTO]]:
+    """Normalise one adapter batch call into one result per item.
+
+    An adapter exception fails every item in the batch with the error message;
+    an item the adapter returned no result for fails with "PeopleSoft returned
+    no result". A broken call is reported per section, never lost.
+    """
     try:
-        results = ib.write_sections(term_id, writes)
+        results = call(items)
     except Exception as exc:  # a broken call is reported per section, never lost
         message = f"{type(exc).__name__}: {exc}"
         results = [
-            SectionWriteResultDTO(key=write.key, status="ERROR", message=message)
-            for write in writes
+            SectionWriteResultDTO(key=key_of(item), status="ERROR", message=message)
+            for item in items
         ]
     by_key = {result.key: result for result in results}
     return [
         (
-            write,
-            by_key.get(write.key)
+            item,
+            by_key.get(key_of(item))
             or SectionWriteResultDTO(
-                key=write.key, status="ERROR", message="PeopleSoft returned no result"
+                key=key_of(item), status="ERROR", message="PeopleSoft returned no result"
             ),
         )
-        for write in writes
-    ]
-
-
-def _delete_sections(
-    ib: IBAdapter, term_id: str, keys: list[SectionKey]
-) -> list[tuple[SectionKey, SectionWriteResultDTO]]:
-    """Remove every stale, enrollment-free section; an adapter error fails those."""
-    try:
-        results = ib.delete_sections(term_id, keys)
-    except Exception as exc:
-        message = f"{type(exc).__name__}: {exc}"
-        results = [
-            SectionWriteResultDTO(key=key, status="ERROR", message=message) for key in keys
-        ]
-    by_key = {result.key: result for result in results}
-    return [
-        (
-            key,
-            by_key.get(key)
-            or SectionWriteResultDTO(
-                key=key, status="ERROR", message="PeopleSoft returned no result"
-            ),
-        )
-        for key in keys
+        for item in items
     ]
 
 
