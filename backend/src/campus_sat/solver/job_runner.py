@@ -1,0 +1,405 @@
+"""The async solve job runner: submit, claim and run one job, poll, cancel.
+
+No HTTP request ever runs the solver: `submit_solve` only writes a `QUEUED` row
+pinned to the versions it may read, and a worker calls `run_next_job`, which
+claims the oldest `QUEUED` job and runs the pure kernel on it.
+
+Cancellation: `cancel_job` flips `cancel_requested`. A `QUEUED` job becomes
+`CANCELLED` at once; a `RUNNING` job is finalised as `CANCELLED` by the runner
+instead of storing the result. The kernel is one blocking `solve()` call with
+no best-so-far callback, so the runner re-reads the flag before building the
+input and again after `solve()` returns; a cancelled run discards its output.
+
+Mapping from the pinned inputs to `SolveInput` (`build_solve_input`):
+
+- **Sections** come from the pinned projection's per-course `sections` count,
+  in payload order: `course_id` with `sections = N` yields the section ids
+  `f"{course_id}-01"` ... `f"{course_id}-{N:02d}"` (courses with 0 sections
+  yield none). Each section asks for `DEFAULT_MEETINGS_PER_WEEK` meetings of
+  `DEFAULT_SESSION_MINUTES` and an `expected_enrollment` equal to the
+  projection's per-course section capacity assumption (`assumptions.
+  section_capacity[course_id].value`), so a section is placed in a room sized
+  for the seats the projection budgeted for it.
+- **Rooms and faculty** come from the pinned snapshot's `rooms` and `faculty`
+  datasets (never live IB, never a later snapshot). IB publishes no faculty
+  availability or day preferences, so those stay empty.
+- **Term grid**: IB publishes no weekly grid, so the documented Phase 1 default
+  is `DEFAULT_TEACHING_DAYS` x `DEFAULT_SLOTS_PER_DAY_MINUTES`, with no
+  holidays. (A configurable grid arrives with the constraint configuration.)
+- **Links, overrides**: empty for this task; the kernel accepts them and
+  `SolveInput` carries the fields, but nothing in the pinned inputs feeds them.
+
+The mapping is deterministic: same pinned inputs, same `SolveInput`.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from campus_sat.audit.ledger import append_audit
+from campus_sat.db.models import ProjectionVersion, Snapshot, utcnow
+from campus_sat.ib.contracts import FacultyDTO, RoomDTO
+from campus_sat.projection.engine import get_projection_version
+from campus_sat.rbac.capabilities import Actor
+from campus_sat.setup.service import get_setup_version
+from campus_sat.snapshots.service import get_snapshot
+from campus_sat.solver.job_models import (
+    TERMINAL_STATUSES,
+    SolveJob,
+    SolveJobStatus,
+    SolveJobView,
+    SolveRequest,
+    to_view,
+)
+from campus_sat.solver.kernel import solve
+from campus_sat.solver.models import (
+    Faculty,
+    Room,
+    SectionRequirement,
+    SolveInput,
+    SolveOutput,
+    TermGrid,
+)
+
+#: Default weekly grid: Monday-Friday, four 2-hour teaching slots (08:00-16:00).
+DEFAULT_TEACHING_DAYS: tuple[str, ...] = ("MON", "TUE", "WED", "THU", "FRI")
+DEFAULT_SLOTS_PER_DAY_MINUTES: tuple[tuple[int, int], ...] = (
+    (480, 600),
+    (600, 720),
+    (720, 840),
+    (840, 960),
+)
+#: One weekly meeting of one hour per projected section.
+DEFAULT_MEETINGS_PER_WEEK = 1
+DEFAULT_SESSION_MINUTES = 60
+#: Seats per section when the projection's assumptions name no capacity.
+DEFAULT_ENROLLMENT = 30
+
+#: The ledger actor attributed to work the worker performs (no human is present).
+WORKER_ACTOR = Actor(actor_id="solve-worker", display_name="Solve worker")
+
+
+class SolveJobNotFound(LookupError):
+    """No solve job with that id."""
+
+
+class SolveJobNotCancellable(ValueError):
+    """The job already reached a terminal state that is not CANCELLED."""
+
+
+# --- submit / poll / cancel -----------------------------------------------------
+
+
+def submit_solve(session: Session, request: SolveRequest, actor: Actor) -> SolveJob:
+    """Queue a solve job pinned to the projection's snapshot, setup and versions.
+
+    The snapshot and setup version are the ones the projection pinned, so a
+    solve always reads exactly the master data and projection it names. Raises
+    `ProjectionVersionNotFound`, `SnapshotNotFound` or `SetupVersionNotFound`
+    when a pinned row is missing.
+    """
+    projection = get_projection_version(session, request.projection_version_id)
+    snapshot = get_snapshot(session, projection.snapshot_id)
+    setup = get_setup_version(session, projection.setup_version_id)
+
+    job = SolveJob(
+        id=uuid.uuid4(),
+        status=SolveJobStatus.QUEUED.value,
+        term_id=projection.term_id,
+        snapshot_id=snapshot.id,
+        setup_version_id=setup.id,
+        projection_version_id=projection.id,
+        constraint_config_version_id=request.constraint_config_version_id,
+        weight_profile_id=request.weight_profile_id,
+        cancel_requested=False,
+        created_by=actor.actor_id,
+    )
+    session.add(job)
+    session.flush()
+
+    append_audit(
+        session,
+        actor=actor,
+        action="SOLVE_SUBMITTED",
+        entity="solve_job",
+        entity_id=str(job.id),
+        before=None,
+        after={"term_id": job.term_id, "pinned": _pinned_dict(job)},
+    )
+    session.commit()
+    return job
+
+
+def poll_job(session: Session, job_id: uuid.UUID) -> SolveJobView:
+    """The job's current state, pins and whatever result exists so far."""
+    job = session.get(SolveJob, job_id)
+    if job is None:
+        raise SolveJobNotFound(str(job_id))
+    return to_view(job)
+
+
+def cancel_job(session: Session, job_id: uuid.UUID, actor: Actor) -> None:
+    """Request cancellation: a QUEUED job becomes CANCELLED, a RUNNING one is flagged.
+
+    Cancelling an already CANCELLED job is a no-op. A job that already holds a
+    result (FEASIBLE, INFEASIBLE, FAILED) cannot be cancelled and raises
+    `SolveJobNotCancellable`.
+    """
+    job = session.get(SolveJob, job_id)
+    if job is None:
+        raise SolveJobNotFound(str(job_id))
+    status = SolveJobStatus(job.status)
+    if status is SolveJobStatus.CANCELLED:
+        return
+    if status in TERMINAL_STATUSES:
+        raise SolveJobNotCancellable(f"solve job {job_id} already finished as {job.status}")
+
+    before = {"status": job.status, "cancel_requested": job.cancel_requested}
+    job.cancel_requested = True
+    action = "SOLVE_CANCEL_REQUESTED"
+    if status is SolveJobStatus.QUEUED:
+        # Never claimed by the worker, so cancellation is final immediately.
+        job.status = SolveJobStatus.CANCELLED.value
+        job.finished_at = utcnow()
+        action = "SOLVE_CANCELLED"
+
+    append_audit(
+        session,
+        actor=actor,
+        action=action,
+        entity="solve_job",
+        entity_id=str(job.id),
+        before=before,
+        after={"status": job.status, "cancel_requested": True},
+    )
+    session.commit()
+
+
+# --- the worker -----------------------------------------------------------------
+
+
+def run_next_job(session: Session) -> None:
+    """Claim the oldest QUEUED job, run the kernel on its pinned inputs, store the outcome.
+
+    Claiming is an optimistic lock: the row is only taken when it is still
+    QUEUED, so two workers never run the same job. The claim is committed
+    before the solve, so a poller sees RUNNING and a cancellation can flip the
+    flag while CP-SAT is working. Any exception is recorded as FAILED on the
+    job (never raised out of the worker loop); returns without doing anything
+    when no job is queued.
+    """
+    job = _claim_next_job(session)
+    if job is None:
+        return
+
+    try:
+        if job.cancel_requested:
+            _finish_cancelled(session, job, runtime_seconds=None)
+            return
+        snapshot, projection = _pinned_inputs(session, job)
+        solve_input = build_solve_input(snapshot, projection)
+        output = solve(solve_input)
+
+        # Re-read the flag: a cancellation may have arrived while solving.
+        session.refresh(job)
+        if job.cancel_requested or output.status == "CANCELLED":
+            _finish_cancelled(session, job, runtime_seconds=output.metrics.runtime_seconds)
+            return
+        _store_output(session, job, output)
+    except Exception as exc:  # a broken run is recorded, never left RUNNING
+        _finish_failed(session, job, exc)
+
+
+def _claim_next_job(session: Session) -> SolveJob | None:
+    """The oldest QUEUED job, moved to RUNNING under an optimistic lock."""
+    while True:
+        candidate = session.scalar(
+            select(SolveJob)
+            .where(SolveJob.status == SolveJobStatus.QUEUED.value)
+            .order_by(SolveJob.created_at, SolveJob.id)
+            .limit(1)
+        )
+        if candidate is None:
+            return None
+        claimed = session.execute(
+            update(SolveJob)
+            .where(
+                SolveJob.id == candidate.id,
+                SolveJob.status == SolveJobStatus.QUEUED.value,
+            )
+            .values(status=SolveJobStatus.RUNNING.value, started_at=utcnow())
+        )
+        session.commit()
+        if claimed.rowcount == 1:
+            session.refresh(candidate)
+            return candidate
+        # Another worker claimed it between the read and the update: try again.
+
+
+def _pinned_inputs(session: Session, job: SolveJob) -> tuple[Snapshot, ProjectionVersion]:
+    """The pinned snapshot and projection, with the pinned setup version verified.
+
+    The setup version is not read by `build_solve_input` (Phase 1 schedules
+    from the snapshot's rooms and faculty), but it is pinned: a job whose setup
+    version is gone cannot run and fails loudly here.
+    """
+    snapshot = get_snapshot(session, job.snapshot_id)
+    get_setup_version(session, job.setup_version_id)
+    projection = get_projection_version(session, job.projection_version_id)
+    return snapshot, projection
+
+
+# --- mapping pinned rows to the kernel's input ----------------------------------
+
+
+def build_solve_input(snapshot: Snapshot, projection: ProjectionVersion) -> SolveInput:
+    """The kernel input for one pinned projection of one pinned snapshot.
+
+    Deterministic and documented in the module docstring: sections from the
+    projection's per-course counts, rooms/faculty from the snapshot rows, and
+    the default weekly grid. No IB call and no later version is read.
+    """
+    payloads = snapshot.raw_payloads or {}
+    rooms = [
+        Room(
+            room_id=dto.room_id,
+            capacity=dto.capacity,
+            room_type=dto.room_type,
+        )
+        for dto in (RoomDTO.model_validate(row) for row in payloads.get("rooms") or [])
+    ]
+    faculty = [
+        Faculty(
+            faculty_id=dto.faculty_id,
+            qualified_courses=list(dto.qualified_courses),
+            contact_hour_limit=dto.contact_hour_limit,
+        )
+        for dto in (FacultyDTO.model_validate(row) for row in payloads.get("faculty") or [])
+    ]
+
+    payload = projection.payload or {}
+    capacities = (payload.get("assumptions") or {}).get("section_capacity") or {}
+    sections: list[SectionRequirement] = []
+    for course_id, course in (payload.get("courses") or {}).items():
+        count = int(course.get("sections") or 0)
+        enrollment = int((capacities.get(course_id) or {}).get("value") or DEFAULT_ENROLLMENT)
+        for index in range(1, count + 1):
+            sections.append(
+                SectionRequirement(
+                    section_id=f"{course_id}-{index:02d}",
+                    course_id=course_id,
+                    meetings_per_week=DEFAULT_MEETINGS_PER_WEEK,
+                    session_minutes=DEFAULT_SESSION_MINUTES,
+                    expected_enrollment=enrollment,
+                )
+            )
+
+    return SolveInput(
+        term=TermGrid(
+            days=list(DEFAULT_TEACHING_DAYS),
+            slots_per_day_minutes=list(DEFAULT_SLOTS_PER_DAY_MINUTES),
+        ),
+        sections=sections,
+        rooms=rooms,
+        faculty=faculty,
+    )
+
+
+# --- finishing a job ------------------------------------------------------------
+
+
+def _store_output(session: Session, job: SolveJob, output: SolveOutput) -> None:
+    """Store the kernel's verdict on the job row and audit the transition."""
+    job.status = output.status
+    job.runtime_seconds = output.metrics.runtime_seconds
+    job.metrics = output.metrics.model_dump(mode="json")
+    job.diagnostic = (
+        output.diagnostic.model_dump(mode="json") if output.diagnostic is not None else None
+    )
+    job.best_so_far = (
+        {
+            section_id: placement.model_dump(mode="json")
+            for section_id, placement in output.assignment.items()
+        }
+        if output.assignment is not None
+        else None
+    )
+    job.error = None
+    job.finished_at = utcnow()
+    append_audit(
+        session,
+        actor=WORKER_ACTOR,
+        action="SOLVE_FINISHED",
+        entity="solve_job",
+        entity_id=str(job.id),
+        before={"status": SolveJobStatus.RUNNING.value},
+        after={
+            "status": job.status,
+            "runtime_seconds": job.runtime_seconds,
+            "proven_optimal": output.metrics.proven_optimal,
+            "diagnostic": output.diagnostic is not None,
+        },
+    )
+    session.commit()
+
+
+def _finish_cancelled(session: Session, job: SolveJob, *, runtime_seconds: float | None) -> None:
+    """Finalise a cancelled run: CANCELLED, with no result stored."""
+    job.status = SolveJobStatus.CANCELLED.value
+    job.runtime_seconds = runtime_seconds
+    job.metrics = None
+    job.diagnostic = None
+    job.best_so_far = None
+    job.error = None
+    job.finished_at = utcnow()
+    append_audit(
+        session,
+        actor=WORKER_ACTOR,
+        action="SOLVE_CANCELLED",
+        entity="solve_job",
+        entity_id=str(job.id),
+        before={"status": SolveJobStatus.RUNNING.value},
+        after={"status": job.status, "runtime_seconds": runtime_seconds},
+    )
+    session.commit()
+
+
+def _finish_failed(session: Session, job: SolveJob, exc: Exception) -> None:
+    """Record a run that raised: FAILED with the reason, never a fabricated schedule."""
+    # The claim was already committed; roll back anything the failed run left open.
+    job_id = job.id
+    session.rollback()
+    job = session.get(SolveJob, job_id)
+    assert job is not None, "a claimed solve job never disappears"
+    job.status = SolveJobStatus.FAILED.value
+    job.error = f"{type(exc).__name__}: {exc}"
+    job.metrics = None
+    job.diagnostic = None
+    job.best_so_far = None
+    job.finished_at = utcnow()
+    append_audit(
+        session,
+        actor=WORKER_ACTOR,
+        action="SOLVE_FAILED",
+        entity="solve_job",
+        entity_id=str(job.id),
+        before={"status": SolveJobStatus.RUNNING.value},
+        after={"status": job.status, "error": job.error},
+    )
+    session.commit()
+
+
+# --- small helpers --------------------------------------------------------------
+
+
+def _pinned_dict(job: SolveJob) -> dict:
+    return {
+        "snapshot_id": str(job.snapshot_id),
+        "setup_version_id": str(job.setup_version_id),
+        "projection_version_id": str(job.projection_version_id),
+        "constraint_config_version_id": job.constraint_config_version_id,
+        "weight_profile_id": job.weight_profile_id,
+    }
