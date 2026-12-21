@@ -38,6 +38,11 @@ class CourseOfferingDTO(_DTO):
     course_id: str
     title: str
     units: int
+    #: PeopleSoft course level (100, 200, 300, 400). `None` means IB does not
+    #: publish it, and the level gate cannot reject the course.
+    level: int | None = None
+    #: Course ids that must be completed before this one can be taken.
+    prerequisites: list[str] = Field(default_factory=list)
 
 
 class RoomDTO(_DTO):

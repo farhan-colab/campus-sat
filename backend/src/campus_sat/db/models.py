@@ -88,6 +88,30 @@ class SetupVersion(Base):
     published_by: Mapped[str] = mapped_column(String(128), nullable=False)
 
 
+class ProjectionVersion(Base):
+    """One projected section count per course for one term, frozen.
+
+    A projection version is immutable once written: an override inserts a new
+    version whose `previous_version_id` names the one it supersedes, so the
+    history is a chain and nothing is ever updated in place. `snapshot_id` and
+    `setup_version_id` pin the frozen snapshot and setup version the projection
+    was computed from; a later snapshot never changes this row.
+    """
+
+    __tablename__ = "projection_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    term_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(nullable=False)
+    snapshot_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    setup_version_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    previous_version_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+
+
 class AuditEntry(Base):
     __tablename__ = "audit_entries"
 

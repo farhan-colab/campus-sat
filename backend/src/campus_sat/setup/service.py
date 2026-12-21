@@ -326,6 +326,11 @@ def get_setup_version(session: Session, version_id: uuid.UUID) -> SetupVersion:
     return version
 
 
+def latest_setup_version(session: Session) -> SetupVersion | None:
+    """The most recently published setup version, or None before any publish."""
+    return session.scalar(select(SetupVersion).order_by(SetupVersion.version.desc()))
+
+
 def to_version_view(version: SetupVersion) -> SetupVersionView:
     return SetupVersionView(
         setup_version_id=version.id,

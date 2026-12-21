@@ -43,6 +43,16 @@ class FacultySetup(_DraftModel):
     contact_hour_limit: int = 0
 
 
+class UnitCapBand(_DraftModel):
+    """A CGPA band and the term unit cap it allows (PRD §6.2).
+
+    The cap is institute configuration: it is never hardcoded in projection.
+    """
+
+    min_cgpa: float
+    max_units: int
+
+
 class Partitions(_DraftModel):
     """Registrar-curated eligibility mappings layered over IB rooms/buildings."""
 
@@ -57,6 +67,7 @@ class SetupDraft(_DraftModel):
     partitions: Partitions = Field(default_factory=Partitions)
     study_plans: dict[str, dict[int, list[str]]] = Field(default_factory=dict)
     faculty: list[FacultySetup] = Field(default_factory=list)
+    unit_caps: list[UnitCapBand] = Field(default_factory=list)
 
     def to_payload(self) -> dict:
         """A JSON-ready copy: sets become sorted lists, keys are stable."""
@@ -89,6 +100,10 @@ class SetupDraft(_DraftModel):
                     "contact_hour_limit": faculty.contact_hour_limit,
                 }
                 for faculty in self.faculty
+            ],
+            "unit_caps": [
+                {"min_cgpa": band.min_cgpa, "max_units": band.max_units}
+                for band in sorted(self.unit_caps, key=lambda band: band.min_cgpa)
             ],
         }
 
@@ -284,6 +299,37 @@ def _validate_faculty(faculty: list[FacultySetup], master: MasterData) -> list[V
     return errors
 
 
+def _validate_unit_caps(unit_caps: list[UnitCapBand]) -> list[ValidationError]:
+    """CGPA bands must be unambiguous and must allow a real term load."""
+    errors: list[ValidationError] = []
+    seen: set[float] = set()
+    for band in sorted(unit_caps, key=lambda band: band.min_cgpa):
+        path = f"unit_caps.{band.min_cgpa}"
+        if band.min_cgpa < 0:
+            errors.append(
+                ValidationError(
+                    path=path,
+                    reason=f"CGPA band {band.min_cgpa} is invalid: CGPA cannot be negative",
+                )
+            )
+        if band.max_units < 1:
+            errors.append(
+                ValidationError(
+                    path=path,
+                    reason=(
+                        f"CGPA band {band.min_cgpa} has max_units {band.max_units}: "
+                        f"a term unit cap must allow at least one unit"
+                    ),
+                )
+            )
+        if band.min_cgpa in seen:
+            errors.append(
+                ValidationError(path=path, reason=f"CGPA band {band.min_cgpa} is defined twice")
+            )
+        seen.add(band.min_cgpa)
+    return errors
+
+
 def validate_setup(draft: SetupDraft, snapshot: SnapshotLike | None = None) -> list[ValidationError]:
     """Every reason `draft` cannot be saved. Empty means valid."""
     master = MasterData.from_snapshot(snapshot)
@@ -291,4 +337,5 @@ def validate_setup(draft: SetupDraft, snapshot: SnapshotLike | None = None) -> l
         *_validate_partitions(draft.partitions, master),
         *_validate_study_plans(draft.study_plans, master),
         *_validate_faculty(draft.faculty, master),
+        *_validate_unit_caps(draft.unit_caps),
     ]
