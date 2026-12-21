@@ -190,22 +190,45 @@ def _add_component_link(
     link: ComponentLink,
     by_section: dict[str, list[tuple[_Candidate, cp_model.IntVar]]],
 ) -> None:
-    """Linked components must choose the same weekly slot pattern."""
+    """Linked components share at least one cohort slot: a common (day, start).
+
+    The linked sections need not have the same weekly duration profile (a 2x90
+    min lecture and a 1x180 min lab are the common real case): each section
+    keeps its own meeting count and `end_min`, and they meet together at one
+    day and start time. A link with no slot every member could take is stated
+    as an infeasible model, so it is diagnosed as `component_link`.
+    """
     members = [section_id for section_id in link.section_ids if section_id in by_section]
     if len(members) < 2:
         return
-    patterns: dict[tuple, cp_model.IntVar] = {}
-    for section_id in members:
-        for candidate, _ in by_section[section_id]:
-            pattern = (candidate.days, candidate.start_min, candidate.end_min)
-            if pattern not in patterns:
-                patterns[pattern] = model.NewBoolVar(
-                    f"link[{link_index},{len(patterns)}]"
-                )
-    model.Add(sum(patterns.values()) == 1)
+    per_section_points = [
+        {
+            (day, candidate.start_min)
+            for candidate, _ in by_section[section_id]
+            for day in candidate.days
+        }
+        for section_id in members
+    ]
+    shared = sorted(set.intersection(*per_section_points))
+    if not shared:
+        model.Add(0 == 1)  # no cohort slot exists that every linked member can take
+        return
+    points = {
+        point: model.NewBoolVar(f"link[{link_index},{index}]")
+        for index, point in enumerate(shared)
+    }
+    model.Add(sum(points.values()) == 1)
     for section_id in members:
         for candidate, var in by_section[section_id]:
-            model.Add(var <= patterns[(candidate.days, candidate.start_min, candidate.end_min)])
+            supporting = [
+                points[point]
+                for point in shared
+                if candidate.start_min == point[1] and point[0] in candidate.days
+            ]
+            if supporting:
+                model.Add(var <= sum(supporting))
+            else:
+                model.Add(var == 0)
 
 
 def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
@@ -401,12 +424,12 @@ def _verify(inp: SolveInput, assignment: dict[str, Placement]) -> int:
                 violations += 1
 
     for link in inp.links:
-        patterns = {
-            (tuple(sorted(place.days)), place.start_min, place.end_min)
+        points = [
+            {(day, place.start_min) for day in place.days}
             for place in (assignment.get(section_id) for section_id in link.section_ids)
             if place is not None
-        }
-        if len(patterns) > 1:
+        ]
+        if len(points) > 1 and not set.intersection(*points):
             violations += 1
     return violations
 
@@ -674,23 +697,29 @@ def solve(inp: SolveInput, *, measurement: bool = False) -> SolveOutput:
     status, solver = _run(built, measurement=measurement)
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         assignment = _extract(built, solver)
-        if not _verify(inp, assignment):
-            overloads = _overloads(inp, built, solver)
-            return SolveOutput(
-                status="FEASIBLE",
-                assignment=assignment,
-                metrics=SolveMetrics(
-                    hard_violations=0,
-                    soft_penalty=_soft_penalty(built, solver, overloads),
-                    overloads=overloads,
-                    drift=None,
-                    unmet=[],
-                    runtime_seconds=time.perf_counter() - started,
-                    proven_optimal=status == cp_model.OPTIMAL,
-                ),
+        violations = _verify(inp, assignment)
+        if violations:
+            # A schedule that breaks a hard constraint is a kernel defect: fail
+            # loudly (as for an invalid model) rather than diagnose it as
+            # INFEASIBLE, which would invent conflicting constraints.
+            raise RuntimeError(
+                f"kernel emitted a schedule with {violations} hard violations"
             )
-        # A schedule that breaks a hard constraint is never presented as valid.
-    if status == cp_model.INFEASIBLE or status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        overloads = _overloads(inp, built, solver)
+        return SolveOutput(
+            status="FEASIBLE",
+            assignment=assignment,
+            metrics=SolveMetrics(
+                hard_violations=0,
+                soft_penalty=_soft_penalty(built, solver, overloads),
+                overloads=overloads,
+                drift=None,
+                unmet=[],
+                runtime_seconds=time.perf_counter() - started,
+                proven_optimal=status == cp_model.OPTIMAL,
+            ),
+        )
+    if status == cp_model.INFEASIBLE:
         return _infeasible(inp, started)
 
     # UNKNOWN: reachable only if the search was cancelled from outside.

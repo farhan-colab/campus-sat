@@ -9,9 +9,12 @@ bounded number of examples keeps the suite fast.
 from __future__ import annotations
 
 import hypothesis.strategies as st
+import pytest
 from hypothesis import given, settings
 
+import campus_sat.solver.kernel as kernel
 from campus_sat.solver.kernel import (
+    COMPONENT_LINK,
     CONTACT_HOURS,
     FACULTY_NO_OVERLAP,
     FACULTY_QUALIFICATION,
@@ -276,6 +279,14 @@ def test_measurement_run_records_time_to_optimal():
     assert out.metrics.proven_optimal is True
 
 
+def test_failed_self_verification_raises_instead_of_reporting_infeasible(monkeypatch):
+    """A hard-constraint bug in the kernel is loud, never a fabricated INFEASIBLE."""
+    monkeypatch.setattr(kernel, "_verify", lambda inp, assignment: 1)
+
+    with pytest.raises(RuntimeError, match="kernel emitted a schedule with 1 hard violations"):
+        kernel.solve(small_instance())
+
+
 # --- hard-constraint behaviour --------------------------------------------------
 
 
@@ -359,6 +370,71 @@ def test_linked_components_share_the_same_slot_pattern():
         lab.end_min,
     )
     assert lecture.room_id != lab.room_id  # one room cannot host both at once
+
+
+def test_linked_lecture_and_lab_with_different_durations_share_a_slot():
+    """A 2x90 min lecture and a 1x180 min lab share a cohort slot, not a profile."""
+    instance = SolveInput(
+        term=TermGrid(days=["MON", "WED"], slots_per_day_minutes=[(480, 720)]),
+        sections=[
+            SectionRequirement(
+                section_id="LEC", course_id="C1", meetings_per_week=2, session_minutes=90
+            ),
+            SectionRequirement(
+                section_id="LAB", course_id="C1", meetings_per_week=1, session_minutes=180
+            ),
+        ],
+        rooms=[
+            Room(room_id="R1", capacity=30, room_type="LECTURE"),
+            Room(room_id="R2", capacity=30, room_type="LAB"),
+        ],
+        faculty=[
+            Faculty(faculty_id="F1", qualified_courses=["C1"]),
+            Faculty(faculty_id="F2", qualified_courses=["C1"]),
+        ],
+        links=[ComponentLink(section_ids=["LEC", "LAB"])],
+    )
+    out = solve(instance)
+
+    assert out.status == "FEASIBLE"
+    lecture, lab = out.assignment["LEC"], out.assignment["LAB"]
+    assert lecture.start_min == lab.start_min  # the shared cohort slot
+    assert set(lecture.days) & set(lab.days)  # ...on a common day
+    assert lecture.end_min - lecture.start_min == 90  # each keeps its own length
+    assert lab.end_min - lab.start_min == 180
+
+
+def test_link_with_no_common_slot_is_diagnosed_as_component_link():
+    instance = SolveInput(
+        term=TermGrid(days=["MON", "TUE"], slots_per_day_minutes=[(480, 600)]),
+        sections=[
+            SectionRequirement(section_id="S1", course_id="C1", session_minutes=60),
+            SectionRequirement(section_id="S2", course_id="C2", session_minutes=60),
+        ],
+        rooms=[
+            Room(room_id="R1", capacity=30, room_type="LECTURE"),
+            Room(room_id="R2", capacity=30, room_type="LECTURE"),
+        ],
+        faculty=[
+            Faculty(
+                faculty_id="F1",
+                qualified_courses=["C1"],
+                unavailable=[Unavailability(day="TUE", start_min=0, end_min=1440)],
+            ),
+            Faculty(
+                faculty_id="F2",
+                qualified_courses=["C2"],
+                unavailable=[Unavailability(day="MON", start_min=0, end_min=1440)],
+            ),
+        ],
+        links=[ComponentLink(section_ids=["S1", "S2"])],
+    )
+    out = solve(instance)
+
+    assert out.status == "INFEASIBLE"
+    assert out.assignment is None
+    assert out.diagnostic.conflicting_constraints == [COMPONENT_LINK]
+    assert set(out.diagnostic.affected_courses) == {"C1", "C2"}
 
 
 def test_enrollment_override_keeps_a_room_that_got_too_small_out():

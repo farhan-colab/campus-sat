@@ -113,8 +113,11 @@ class Faculty(_Model):
 class ComponentLink(_Model):
     """Sections (for example a lecture and its lab) that share one cohort slot.
 
-    Every linked section meets in the same weekly slot pattern: the same days at
-    the same time, in whatever rooms and with whatever faculty each one gets.
+    The linked sections meet together at one common slot: there is a day and a
+    start time that every linked section meets on, in whatever rooms and with
+    whatever faculty each one gets. Their weekly profiles may differ - a 2x90
+    min lecture and a 1x180 min lab share a slot while keeping their own
+    meeting counts and session lengths (`end_min`).
     """
 
     section_ids: list[SectionId]
