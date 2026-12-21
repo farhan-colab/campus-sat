@@ -15,7 +15,7 @@ from campus_sat.ib.contracts import (
     ProgramDTO,
     RequirementProgressDTO,
 )
-from campus_sat.ib.fake_ib import TermFixture
+from campus_sat.ib.fake_ib import FakeIB, TermFixture
 from campus_sat.projection.tiers import Tier
 from tests.fixtures.term_fixture import make_student
 
@@ -61,6 +61,7 @@ def make_projection_term() -> TermFixture:
         *[make_student(f"S-ONPLAN-{index:02d}", level=1) for index in range(ON_PLAN_CHEM101)],
         # --- CHEM-301 (300-level) is out of reach for every one of these ----
         make_student("S-FRESHMAN", level=1),  # freshman, missing prereq CHEM-201
+        make_student("S-FRESHMAN-PREREQ-OK", level=1),  # freshman who passed CHEM-201
         make_student("S-YEAR2-PREREQ-OK", level=2),  # passed CHEM-201: level gate
         make_student("S-YEAR3-NO-PREREQ", level=3),  # level 3, missing CHEM-201
         make_student("S-YEAR3-OVER-CAP", level=3, cgpa=1.5),  # cap 3 units < 4
@@ -69,6 +70,7 @@ def make_projection_term() -> TermFixture:
         _progress("S-FAILED", "CHEM-101", "failed"),
         _progress("S-GRADUATING", "CHEM-101", "core"),  # required, not yet taken
         _progress("S-YEAR2-PREREQ-OK", "CHEM-201", "completed"),
+        _progress("S-FRESHMAN-PREREQ-OK", "CHEM-201", "completed"),
         _progress("S-YEAR3-OVER-CAP", "CHEM-201", "completed"),
     ]
     return TermFixture(
@@ -161,6 +163,69 @@ def setup(client, registrar, snapshot, term_fixture) -> dict:
     return resp.json()
 
 
+#: A term whose snapshot and setup carry none of the data the level,
+#: prerequisite and unit-cap gates need.
+UNGATED_TERM_ID = "2026-UNGATED"
+
+
+def make_ungated_term() -> TermFixture:
+    """A term whose snapshot cannot feed the prerequisite, level or unit-cap gates."""
+    return TermFixture(
+        term_id=UNGATED_TERM_ID,
+        term_name="Fall 2026 (ungated)",
+        students=[
+            make_student("S-LEVEL-1", level=1),
+            make_student("S-LEVEL-4", level=4),
+        ],
+        programs=[ProgramDTO(program_id=PROGRAM_ID, name="BSc Chemistry", level_count=4)],
+        course_offerings=[
+            # No level and no prerequisites: IB published neither.
+            CourseOfferingDTO(course_id="GEN-101", title="General Studies", units=3),
+        ],
+        faculty=[
+            FacultyDTO(
+                faculty_id="F1",
+                name="Dr Curie",
+                qualified_courses=["GEN-101"],
+                contact_hour_limit=12,
+            )
+        ],
+    )
+
+
+def ungated_setup_payload() -> dict:
+    """A setup version with no CGPA unit-cap bands at all."""
+    return {
+        "study_plans": {PROGRAM_ID: {str(level): ["GEN-101"] for level in range(1, 5)}},
+        "faculty": [{"id": "F1", "courses": ["GEN-101"], "contact_hour_limit": 12}],
+    }
+
+
+@pytest.fixture()
+def ungated(client, registrar) -> tuple[dict, dict]:
+    """Snapshot + published setup for the ungated term, served by the shared app."""
+    term = make_ungated_term()
+    app_ib = client.app.state.ib
+    client.app.state.ib = FakeIB(term)
+    try:
+        snapshot = client.post(f"/api/terms/{term.term_id}/snapshots", headers=registrar.headers)
+        assert snapshot.status_code == 201, snapshot.text
+        stored = client.put(
+            "/api/setup/draft",
+            json=ungated_setup_payload(),
+            params={"term_id": term.term_id},
+            headers=registrar.headers,
+        )
+        assert stored.status_code == 200, stored.text
+        published = client.post(
+            "/api/setup/publish", params={"term_id": term.term_id}, headers=registrar.headers
+        )
+        assert published.status_code == 201, published.text
+    finally:
+        client.app.state.ib = app_ib
+    return snapshot.json(), published.json()
+
+
 # --- test helpers -------------------------------------------------------------
 
 
@@ -177,6 +242,7 @@ class ProjectedCourse:
         self.unmet_by_tier = {Tier(tier): count for tier, count in body["unmet_by_tier"].items()}
         self.assumptions_id = body["assumptions_id"]
         self.overridden = body["overridden"]
+        self.gates_skipped = body["gates_skipped"]
 
     @property
     def students_total(self) -> int:
@@ -255,6 +321,64 @@ def test_assumptions_record_the_gate_that_rejected_each_student(client, registra
     chem101 = eligibility["CHEM-101"]
     assert "S-YEAR3-OVER-CAP" in {entry["student_id"] for entry in chem101["rejected"]}
     assert chem101["eligible"] == sum(result.course("CHEM-101").students_by_tier.values())
+
+
+def test_freshman_is_rejected_from_a_300_level_course(client, registrar, snapshot, setup):
+    # S-FRESHMAN-PREREQ-OK passed every other gate (requirement, prerequisite,
+    # unit cap); only the level gate can keep a Freshman out of CHEM-301.
+    result = run_projection(client, registrar, snapshot, setup)
+    rejected = {
+        entry["student_id"]: entry
+        for entry in result.assumptions["eligibility"]["CHEM-301"]["rejected"]
+    }
+    freshman = rejected["S-FRESHMAN-PREREQ-OK"]
+    assert freshman["gate"] == "LEVEL"
+    assert freshman["spec_step"] == 3
+    assert "300" in freshman["reason"] and "level 1" in freshman["reason"]
+    assert result.course("CHEM-301").students_total == 0
+
+
+# --- skipped-gate disclosure --------------------------------------------------
+
+
+def test_skipped_gates_are_disclosed_when_snapshot_and_setup_lack_the_data(
+    client, registrar, ungated
+):
+    snapshot, setup = ungated
+    run = run_projection(client, registrar, snapshot, setup)
+    disclosed = run.assumptions["eligibility"]["GEN-101"]["gates_skipped"]
+
+    # Every gate whose inputs the snapshot/setup did not carry is named, with why.
+    assert set(disclosed) == {"PREREQUISITE", "LEVEL", "UNIT_CAP"}
+    assert "prerequisite" in disclosed["PREREQUISITE"]
+    assert "level" in disclosed["LEVEL"]
+    assert "CGPA" in disclosed["UNIT_CAP"]
+
+    # The disclosure is in the projection response, per course...
+    assert run.course("GEN-101").gates_skipped == disclosed
+    # ...and frozen into the version's assumptions, so a reader can see what never ran.
+    view = read_projection(client, registrar, run.projection_version_id)
+    assert view["courses"]["GEN-101"]["gates_skipped"] == disclosed
+    assert view["assumptions"]["eligibility"]["GEN-101"]["gates_skipped"] == disclosed
+
+    # The snapshot cannot level-gate either student, so the level-1 student is
+    # counted: the overstated demand is disclosed, never silent.
+    assert run.course("GEN-101").students_total == 2
+
+
+def test_fully_specified_course_discloses_no_skipped_gates(client, registrar, snapshot, setup):
+    result = run_projection(client, registrar, snapshot, setup)
+
+    # CHEM-301 carries a level and a prerequisite, and every student has a
+    # CGPA unit-cap band: all four gates ran.
+    assert result.course("CHEM-301").gates_skipped == {}
+    assert result.assumptions["eligibility"]["CHEM-301"]["gates_skipped"] == {}
+
+    # An offering with no prerequisites can still be level-gated and unit-capped;
+    # only the prerequisite gate is disclosed as skipped.
+    chem101 = result.course("CHEM-101")
+    assert set(chem101.gates_skipped) == {"PREREQUISITE"}
+    assert result.assumptions["eligibility"]["CHEM-101"]["gates_skipped"] == chem101.gates_skipped
 
 
 # --- tiers and section math ---------------------------------------------------

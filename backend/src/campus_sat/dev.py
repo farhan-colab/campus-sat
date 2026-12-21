@@ -77,8 +77,15 @@ def make_dev_fixture(term_id: str | None = None) -> TermFixture:
             ProgramDTO(program_id="P2", name="BSc Physics", level_count=4),
         ],
         course_offerings=[
-            CourseOfferingDTO(course_id="CS101", title="Intro to CS", units=3),
-            CourseOfferingDTO(course_id="PHY101", title="Intro to Physics", units=4),
+            CourseOfferingDTO(course_id="CS101", title="Intro to CS", units=3, level=100),
+            CourseOfferingDTO(course_id="PHY101", title="Intro to Physics", units=4, level=100),
+            CourseOfferingDTO(
+                course_id="CS301",
+                title="Algorithms",
+                units=3,
+                level=300,
+                prerequisites=["CS101"],
+            ),
         ],
         rooms=[
             RoomDTO(room_id="B01-R1", building="B01", capacity=60, room_type="LECTURE"),
@@ -94,6 +101,12 @@ def make_dev_fixture(term_id: str | None = None) -> TermFixture:
             ),
             FacultyDTO(
                 faculty_id="F2", name="Dr Ohm", qualified_courses=["PHY101"], contact_hour_limit=10
+            ),
+            FacultyDTO(
+                faculty_id="F3",
+                name="Dr Knuth",
+                qualified_courses=["CS301"],
+                contact_hour_limit=12,
             ),
         ],
         requirement_progress=[

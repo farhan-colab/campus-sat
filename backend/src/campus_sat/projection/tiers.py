@@ -265,6 +265,38 @@ def is_eligible(
     return evaluate_eligibility(student, course, progress, setup).eligible
 
 
+def skipped_gates(
+    course: CourseOfferingDTO,
+    setup: SetupVersion,
+    students: Sequence[StudentDTO] = (),
+) -> dict[str, str]:
+    """Gates the snapshot/setup leaves nothing to evaluate, gate -> why.
+
+    A gate that cannot run never rejects anyone, so without this disclosure a
+    projection can overstate demand while looking fully audited. Keys are
+    `EligibilityGate` values:
+
+    - `PREREQUISITE`: the snapshot row carries no prerequisites (`[]` cannot be
+      told apart from "IB did not publish them", so it is always disclosed).
+    - `LEVEL`: the snapshot row carries no course level, so no student can be
+      level-gated.
+    - `UNIT_CAP`: the setup version has no CGPA unit-cap band, or one of the
+      students' CGPAs is covered by none.
+    """
+    skipped: dict[str, str] = {}
+    if not course.prerequisites:
+        skipped[EligibilityGate.PREREQUISITE.value] = "snapshot has no prerequisites"
+    if course.level is None:
+        skipped[EligibilityGate.LEVEL.value] = "snapshot has no course level"
+    if not (setup.payload.get("unit_caps") or []):
+        skipped[EligibilityGate.UNIT_CAP.value] = "setup has no CGPA unit-cap band configured"
+    elif any(unit_cap(setup, student.cgpa) is None for student in students):
+        skipped[EligibilityGate.UNIT_CAP.value] = (
+            "no CGPA unit-cap band configured for every student's CGPA"
+        )
+    return skipped
+
+
 def demand_tier(
     student: StudentDTO,
     course: CourseOfferingDTO,

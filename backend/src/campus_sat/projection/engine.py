@@ -24,7 +24,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -36,6 +36,7 @@ from campus_sat.projection.tiers import (
     Tier,
     demand_tier,
     evaluate_eligibility,
+    skipped_gates,
 )
 from campus_sat.rbac.capabilities import Actor
 from campus_sat.timeutil import iso_utc
@@ -68,6 +69,8 @@ class ProjectedCourse:
     unmet_by_tier: dict[Tier, int]
     assumptions_id: str
     overridden: bool = False
+    #: Gates the snapshot/setup gave nothing to evaluate: gate -> why.
+    gates_skipped: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -169,7 +172,9 @@ def project(
     `instructor_capacity` and `section_capacity` are the Registrar's per-course
     assumptions; a course named in neither falls back to the qualified-faculty
     ceiling and `DEFAULT_SECTION_CAPACITY`. Every student each gate rejected is
-    recorded in the assumptions payload.
+    recorded in the assumptions payload, and every gate that could not be
+    evaluated at all (absent course level/prerequisites, absent unit-cap band)
+    is disclosed in `gates_skipped`, per course.
     """
     instructor_capacity = dict(instructor_capacity or {})
     section_capacity = dict(section_capacity or {})
@@ -195,6 +200,7 @@ def project(
     for course in offerings:
         students_by_tier: dict[Tier, int] = {}
         rejected: list[dict] = []
+        skipped = skipped_gates(course, setup, students)
         for student in students:
             progress = progress_by_student.get(student.student_id, [])
             decision = evaluate_eligibility(student, course, progress, setup)
@@ -225,6 +231,7 @@ def project(
             "tier_weighted_demand": demand,
             "eligible": sum(students_by_tier.values()),
             "rejected": rejected,
+            "gates_skipped": skipped,
         }
         assumptions_id = _assumptions_id(
             course.course_id, snapshot_id, setup_version_id, assumptions_entry
@@ -236,12 +243,14 @@ def project(
             instructor_cap_applied=sections < needed,
             unmet_by_tier=unmet,
             assumptions_id=assumptions_id,
+            gates_skipped=skipped,
         )
         instructor_assumptions[course.course_id] = instructor_assumption
         section_assumptions[course.course_id] = section_assumption
         eligibility[course.course_id] = {
             "eligible": assumptions_entry["eligible"],
             "rejected": rejected,
+            "gates_skipped": skipped,
         }
 
     return ProjectionResult(
@@ -269,6 +278,8 @@ class ProjectionCourseView(BaseModel):
     unmet_by_tier: dict[Tier, int]
     assumptions_id: str
     overridden: bool = False
+    #: Gates that were never evaluated (absent snapshot/setup data), gate -> why.
+    gates_skipped: dict[str, str] = Field(default_factory=dict)
 
 
 class ProjectionVersionView(BaseModel):
@@ -320,6 +331,7 @@ def _course_payload(course: ProjectedCourse) -> dict:
         },
         "assumptions_id": course.assumptions_id,
         "overridden": course.overridden,
+        "gates_skipped": dict(course.gates_skipped),
     }
 
 
