@@ -1,0 +1,706 @@
+"""CP-SAT solver kernel: `SolveInput` in, schedule + metrics (+ diagnostic) out.
+
+Pure kernel: no database, no HTTP, no PeopleSoft. It guarantees:
+
+- **Hard constraints** (room eligibility and capacity, room and faculty
+  no-overlap, faculty qualification and unavailability, section exactly one
+  placement, linked components sharing a cohort slot, the term grid) hold on
+  every schedule returned as FEASIBLE. The schedule is re-verified
+  independently before it is returned, so `hard_violations` is always 0.
+- **Contact-hour limits** are soft at a high, lexicographically protected
+  penalty: zero overload beats every other consideration, so an overload is
+  flagged only when no feasible alternative exists.
+- **Infeasibility** yields a diagnostic, never a broken schedule: a
+  minimal-relaxation pass names the conflicting constraint families and the
+  courses they touch.
+
+Modelling: one boolean `x[section, room, faculty, day_slot]` per candidate
+placement (a section's `meetings_per_week` days share one start/end time).
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+from ortools.sat.python import cp_model
+
+from campus_sat.solver.models import (
+    ComponentLink,
+    Diagnostic,
+    Faculty,
+    Overload,
+    Placement,
+    SectionRequirement,
+    SolveInput,
+    SolveMetrics,
+    SolveOutput,
+    TermGrid,
+    Unmet,
+)
+
+# --- configuration -------------------------------------------------------------
+
+#: Soft objective weights, the Phase 1 defaults: institute variance is
+#: configuration, so these are named and in one place rather than buried.
+PREFERENCE_WEIGHT = 1  # per meeting on a day the faculty member did not prefer
+SPREAD_WEIGHT = 1  # per pair of consecutive days one section meets on
+OVERLOAD_PENALTY_PER_HOUR = 1000.0  # reported soft penalty per overloaded hour
+
+# --- constraint families, named as the diagnostic reports them ---------------
+
+SECTION_EXACTLY_ONE = "section_exactly_one"
+ROOM_ELIGIBILITY = "room_eligibility"
+ROOM_CAPACITY = "room_capacity"
+ROOM_NO_OVERLAP = "room_no_overlap"
+FACULTY_QUALIFICATION = "faculty_qualification"
+FACULTY_NO_OVERLAP = "faculty_no_overlap"
+FACULTY_UNAVAILABILITY = "faculty_unavailability"
+COMPONENT_LINK = "component_link"
+TERM_GRID = "term_grid"
+CONTACT_HOURS = "contact_hours"
+
+#: Families the diagnostic may relax, in a fixed order so the diagnostic is
+#: deterministic. `CONTACT_HOURS` is the overload allowance: relaxing it lets
+#: limits be exceeded, which only matters when `SolveInput.allow_overload` is
+#: False. `SECTION_EXACTLY_ONE` is never relaxed: dropping sections is not a
+#: relaxation, it is not solving the term.
+RELAXABLE_FAMILIES: tuple[str, ...] = (
+    TERM_GRID,
+    ROOM_ELIGIBILITY,
+    ROOM_CAPACITY,
+    FACULTY_QUALIFICATION,
+    FACULTY_UNAVAILABILITY,
+    FACULTY_NO_OVERLAP,
+    ROOM_NO_OVERLAP,
+    COMPONENT_LINK,
+    CONTACT_HOURS,
+)
+
+Relaxed = frozenset[str]
+
+
+# --- internal CP-SAT model -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    """One legal placement of one section, and its soft objective cost."""
+
+    section_id: str
+    room_id: str
+    faculty_id: str
+    days: tuple[str, ...]
+    start_min: int
+    end_min: int
+    cost: int
+
+
+@dataclass
+class _Built:
+    """A CP-SAT model plus the handles needed to read its solution back."""
+
+    model: cp_model.CpModel
+    entries: list[tuple[_Candidate, cp_model.IntVar]]
+    #: faculty id -> excess-minutes variable, for contact hours over the limit
+    excess: dict[str, cp_model.IntVar]
+
+
+def _overlaps(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_start < b_end and b_start < a_end
+
+
+def _day_sets(
+    term: TermGrid, section: SectionRequirement, relaxed: Relaxed
+) -> list[tuple[str, ...]]:
+    """The weekly day patterns a section may use (distinct days, in grid order)."""
+    days = term.days if TERM_GRID in relaxed else term.teaching_days
+    meetings = section.meetings_per_week
+    if meetings < 1 or meetings > len(days):
+        return []
+    return list(itertools.combinations(days, meetings))
+
+
+def _session_patterns(
+    term: TermGrid, section: SectionRequirement, relaxed: Relaxed
+) -> list[tuple[int, int]]:
+    """The (start, end) session patterns that fit a daily slot."""
+    patterns = []
+    for slot_start, slot_end in term.slots_per_day_minutes:
+        if TERM_GRID in relaxed or slot_end - slot_start >= section.session_minutes:
+            patterns.append((slot_start, slot_start + section.session_minutes))
+    return patterns
+
+
+def _candidate_cost(faculty: Faculty, days: tuple[str, ...], positions: dict[str, int]) -> int:
+    cost = 0
+    if faculty.preferred_days:
+        cost += PREFERENCE_WEIGHT * sum(1 for day in days if day not in faculty.preferred_days)
+    adjacent = sum(
+        1
+        for before, after in itertools.pairwise(days)
+        if positions[after] == positions[before] + 1
+    )
+    return cost + SPREAD_WEIGHT * adjacent
+
+
+def _add_time_exclusivity(
+    model: cp_model.CpModel,
+    entries: list[tuple[_Candidate, cp_model.IntVar]],
+    key: Callable[[_Candidate], str],
+) -> None:
+    """At most one section at a time per resource (a room, a faculty member).
+
+    For every time point (day, interval) that appears in the resource's
+    candidates, the placements overlapping it must sum to at most one. Any two
+    overlapping placements overlap at one of their own time points, so this is
+    exactly a non-overlap constraint.
+    """
+    groups: dict[str, list[tuple[_Candidate, cp_model.IntVar]]] = defaultdict(list)
+    for candidate, var in entries:
+        groups[key(candidate)].append((candidate, var))
+
+    for members in groups.values():
+        if len({candidate.section_id for candidate, _ in members}) < 2:
+            continue
+        points = {
+            (day, candidate.start_min, candidate.end_min)
+            for candidate, _ in members
+            for day in candidate.days
+        }
+        for day, start_min, end_min in sorted(points):
+            overlapping = [
+                (candidate, var)
+                for candidate, var in members
+                if day in candidate.days
+                and _overlaps(candidate.start_min, candidate.end_min, start_min, end_min)
+            ]
+            if len({candidate.section_id for candidate, _ in overlapping}) < 2:
+                continue
+            model.Add(sum(var for _, var in overlapping) <= 1)
+
+
+def _add_component_link(
+    model: cp_model.CpModel,
+    link_index: int,
+    link: ComponentLink,
+    by_section: dict[str, list[tuple[_Candidate, cp_model.IntVar]]],
+) -> None:
+    """Linked components must choose the same weekly slot pattern."""
+    members = [section_id for section_id in link.section_ids if section_id in by_section]
+    if len(members) < 2:
+        return
+    patterns: dict[tuple, cp_model.IntVar] = {}
+    for section_id in members:
+        for candidate, _ in by_section[section_id]:
+            pattern = (candidate.days, candidate.start_min, candidate.end_min)
+            if pattern not in patterns:
+                patterns[pattern] = model.NewBoolVar(
+                    f"link[{link_index},{len(patterns)}]"
+                )
+    model.Add(sum(patterns.values()) == 1)
+    for section_id in members:
+        for candidate, var in by_section[section_id]:
+            model.Add(var <= patterns[(candidate.days, candidate.start_min, candidate.end_min)])
+
+
+def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
+    """Build the CP-SAT model, or None when a section has no legal placement."""
+    model = cp_model.CpModel()
+    positions = {day: index for index, day in enumerate(inp.term.days)}
+    entries: list[tuple[_Candidate, cp_model.IntVar]] = []
+    by_section: dict[str, list[tuple[_Candidate, cp_model.IntVar]]] = {}
+
+    for section in inp.sections:
+        effective = inp.effective(section)
+        rooms = [
+            room
+            for room in inp.rooms
+            if (ROOM_ELIGIBILITY in relaxed or room.matches_type(effective))
+            and (ROOM_CAPACITY in relaxed or room.fits_capacity(effective))
+        ]
+        qualified = set(inp.qualified_for(section))
+        members = [
+            faculty
+            for faculty in inp.faculty
+            if FACULTY_QUALIFICATION in relaxed or faculty.faculty_id in qualified
+        ]
+        day_sets = _day_sets(inp.term, section, relaxed)
+        sessions = _session_patterns(inp.term, section, relaxed)
+
+        candidates: list[tuple[_Candidate, cp_model.IntVar]] = []
+        for room in rooms:
+            for faculty in members:
+                for days in day_sets:
+                    for start_min, end_min in sessions:
+                        if FACULTY_UNAVAILABILITY not in relaxed and not all(
+                            faculty.is_available(day, start_min, end_min) for day in days
+                        ):
+                            continue
+                        candidate = _Candidate(
+                            section_id=section.section_id,
+                            room_id=room.room_id,
+                            faculty_id=faculty.faculty_id,
+                            days=days,
+                            start_min=start_min,
+                            end_min=end_min,
+                            cost=_candidate_cost(faculty, days, positions),
+                        )
+                        candidates.append(
+                            (
+                                candidate,
+                                model.NewBoolVar(f"x[{section.section_id},{len(candidates)}]"),
+                            )
+                        )
+        if not candidates:
+            return None
+        by_section[section.section_id] = candidates
+        entries.extend(candidates)
+
+    # Hard: every section gets exactly one placement.
+    for candidates in by_section.values():
+        model.Add(sum(var for _, var in candidates) == 1)
+
+    # Hard: a room and a faculty member each host at most one section at a time.
+    if ROOM_NO_OVERLAP not in relaxed:
+        _add_time_exclusivity(model, entries, key=lambda candidate: candidate.room_id)
+    if FACULTY_NO_OVERLAP not in relaxed:
+        _add_time_exclusivity(model, entries, key=lambda candidate: candidate.faculty_id)
+
+    # Hard: linked components meet in the same cohort slot.
+    if COMPONENT_LINK not in relaxed:
+        for index, link in enumerate(inp.links):
+            _add_component_link(model, index, link, by_section)
+
+    # Soft: faculty preferences and spread, plus contact hours over the limit.
+    section_minutes = {
+        section.section_id: section.meetings_per_week * section.session_minutes
+        for section in inp.sections
+    }
+    soft_cost = sum(var * candidate.cost for candidate, var in entries)
+    total_excess: list[cp_model.IntVar] = []
+    excess: dict[str, cp_model.IntVar] = {}
+    allow_overload = inp.allow_overload or CONTACT_HOURS in relaxed
+    for faculty in inp.faculty:
+        taught = [
+            (candidate, var)
+            for candidate, var in entries
+            if candidate.faculty_id == faculty.faculty_id
+        ]
+        if not taught or faculty.contact_hour_limit is None:
+            continue
+        load = sum(var * section_minutes[candidate.section_id] for candidate, var in taught)
+        limit_minutes = faculty.contact_hour_limit * 60
+        if allow_overload:
+            upper = sum(section_minutes[candidate.section_id] for candidate, _ in taught)
+            excess[faculty.faculty_id] = model.NewIntVar(
+                0, upper, f"excess[{faculty.faculty_id}]"
+            )
+            model.Add(excess[faculty.faculty_id] >= load - limit_minutes)
+            total_excess.append(excess[faculty.faculty_id])
+        else:
+            model.Add(load <= limit_minutes)
+
+    objective = soft_cost
+    if total_excess:
+        # Lexicographic: one minute less overload beats every soft saving.
+        max_soft_cost = sum(
+            max((candidate.cost for candidate, _ in candidates), default=0)
+            for candidates in by_section.values()
+        )
+        objective = (max_soft_cost + 1) * sum(total_excess) + soft_cost
+    model.Minimize(objective)
+    return _Built(model=model, entries=entries, excess=excess)
+
+
+def _make_solver(*, measurement: bool) -> cp_model.CpSolver:
+    """CP-SAT pinned to the harness's deterministic, unbounded settings.
+
+    One worker and a fixed seed make a schedule reproducible; a measurement
+    run additionally states the absence of a time limit explicitly, so its
+    runtime is the time to a proven optimum and nothing else.
+    """
+    solver = cp_model.CpSolver()
+    solver.parameters.num_search_workers = 1
+    solver.parameters.random_seed = 0
+    if measurement:
+        solver.parameters.max_time_in_seconds = math.inf
+    return solver
+
+
+def _run(built: _Built, *, measurement: bool = False) -> tuple[int, cp_model.CpSolver]:
+    solver = _make_solver(measurement=measurement)
+    status = solver.Solve(built.model)
+    if status == cp_model.MODEL_INVALID:
+        raise RuntimeError("the solver kernel built an invalid CP-SAT model")
+    return status, solver
+
+
+def _is_feasible(inp: SolveInput, relaxed: Relaxed) -> bool:
+    built = _build(inp, relaxed=relaxed)
+    if built is None:
+        return False
+    status, _ = _run(built)
+    return status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+
+
+# --- verification --------------------------------------------------------------
+
+
+def _verify(inp: SolveInput, assignment: dict[str, Placement]) -> int:
+    """Count hard-constraint violations, independently of how they were found.
+
+    A schedule the kernel presents as FEASIBLE must score 0 here.
+    """
+    violations = 0
+    for section in inp.sections:
+        place = assignment.get(section.section_id)
+        if place is None:
+            violations += 1
+            continue
+        effective = inp.effective(section)
+        room = next((room for room in inp.rooms if room.room_id == place.room_id), None)
+        if room is None or not room.allows(effective):
+            violations += 1
+        if place.faculty_id not in inp.qualified_for(section):
+            violations += 1
+        faculty = next(
+            (member for member in inp.faculty if member.faculty_id == place.faculty_id), None
+        )
+        in_grid = (
+            len(set(place.days)) == len(place.days) == section.meetings_per_week
+            and all(day in inp.term.teaching_days for day in place.days)
+            and any(
+                place.start_min == slot_start
+                and place.end_min == place.start_min + section.session_minutes
+                and place.end_min <= slot_end
+                for slot_start, slot_end in inp.term.slots_per_day_minutes
+            )
+        )
+        if not in_grid:
+            violations += 1
+        if faculty is None or not all(
+            faculty.is_available(day, place.start_min, place.end_min) for day in place.days
+        ):
+            violations += 1
+
+    placements = list(assignment.items())
+    for index, (_, first) in enumerate(placements):
+        for _, second in placements[index + 1 :]:
+            if not set(first.days) & set(second.days):
+                continue
+            if not _overlaps(first.start_min, first.end_min, second.start_min, second.end_min):
+                continue
+            if first.room_id == second.room_id:
+                violations += 1
+            if first.faculty_id == second.faculty_id:
+                violations += 1
+
+    for link in inp.links:
+        patterns = {
+            (tuple(sorted(place.days)), place.start_min, place.end_min)
+            for place in (assignment.get(section_id) for section_id in link.section_ids)
+            if place is not None
+        }
+        if len(patterns) > 1:
+            violations += 1
+    return violations
+
+
+# --- reading the solution back ---------------------------------------------------
+
+
+def _extract(built: _Built, solver: cp_model.CpSolver) -> dict[str, Placement]:
+    assignment: dict[str, Placement] = {}
+    for candidate, var in built.entries:
+        if solver.Value(var):
+            assignment[candidate.section_id] = Placement(
+                room_id=candidate.room_id,
+                faculty_id=candidate.faculty_id,
+                days=list(candidate.days),
+                start_min=candidate.start_min,
+                end_min=candidate.end_min,
+            )
+    return assignment
+
+
+def _overloads(inp: SolveInput, built: _Built, solver: cp_model.CpSolver) -> list[Overload]:
+    overloads = []
+    for faculty in inp.faculty:
+        excess = built.excess.get(faculty.faculty_id)
+        if excess is None:
+            continue
+        minutes = solver.Value(excess)
+        if minutes > 0:
+            overloads.append(Overload(faculty_id=faculty.faculty_id, excess_hours=minutes / 60))
+    return overloads
+
+
+def _soft_penalty(
+    built: _Built, solver: cp_model.CpSolver, overloads: list[Overload]
+) -> float:
+    penalty = sum(solver.Value(var) * candidate.cost for candidate, var in built.entries)
+    penalty += OVERLOAD_PENALTY_PER_HOUR * sum(overload.excess_hours for overload in overloads)
+    return float(penalty)
+
+
+# --- infeasibility diagnostics ----------------------------------------------------
+
+
+def _courses(sections: Iterable[SectionRequirement]) -> list[str]:
+    """Distinct course ids, in section order."""
+    seen: list[str] = []
+    for section in sections:
+        if section.course_id not in seen:
+            seen.append(section.course_id)
+    return seen
+
+
+def _structural_conflicts(inp: SolveInput) -> list[str]:
+    """Families that leave a section with no placement even fully relaxed."""
+    conflicts = [SECTION_EXACTLY_ONE]
+    if not inp.rooms:
+        conflicts.extend([ROOM_ELIGIBILITY, ROOM_CAPACITY])
+    if not inp.faculty:
+        conflicts.append(FACULTY_QUALIFICATION)
+    if any(
+        section.meetings_per_week < 1
+        or section.meetings_per_week > len(inp.term.days)
+        or not inp.term.slots_per_day_minutes
+        for section in inp.sections
+    ):
+        conflicts.append(TERM_GRID)
+    return conflicts
+
+
+def _family_participants(inp: SolveInput, family: str) -> set[str]:
+    """Ids of the sections a constraint family actually constrains here."""
+    sections = inp.sections
+    if family == SECTION_EXACTLY_ONE:
+        return {section.section_id for section in sections}
+    if family == ROOM_CAPACITY:
+        return {
+            section.section_id
+            for section in sections
+            if any(
+                room.matches_type(inp.effective(section))
+                and not room.fits_capacity(inp.effective(section))
+                for room in inp.rooms
+            )
+        }
+    if family == ROOM_ELIGIBILITY:
+        return {
+            section.section_id
+            for section in sections
+            if any(
+                room.fits_capacity(inp.effective(section))
+                and not room.matches_type(inp.effective(section))
+                for room in inp.rooms
+            )
+        }
+    if family == FACULTY_QUALIFICATION:
+        return {
+            section.section_id for section in sections if not inp.qualified_for(section)
+        }
+    if family == FACULTY_UNAVAILABILITY:
+        return {
+            section.section_id
+            for section in sections
+            if any(
+                member.unavailable
+                for member in inp.faculty
+                if member.faculty_id in inp.qualified_for(section)
+            )
+        }
+    if family == FACULTY_NO_OVERLAP:
+        qualified = {
+            section.section_id: set(inp.qualified_for(section)) for section in sections
+        }
+        return {
+            section_id
+            for section_id, faculty_ids in qualified.items()
+            if any(
+                other != section_id and faculty_ids & other_ids
+                for other, other_ids in qualified.items()
+            )
+        }
+    if family == ROOM_NO_OVERLAP:
+        allowed = {
+            section.section_id: {
+                room.room_id for room in inp.rooms if room.allows(inp.effective(section))
+            }
+            for section in sections
+        }
+        return {
+            section_id
+            for section_id, room_ids in allowed.items()
+            if any(
+                other != section_id and room_ids & other_ids
+                for other, other_ids in allowed.items()
+            )
+        }
+    if family == COMPONENT_LINK:
+        linked = {section_id for link in inp.links for section_id in link.section_ids}
+        return {section.section_id for section in sections if section.section_id in linked}
+    if family == CONTACT_HOURS:
+        return {
+            section.section_id
+            for section in sections
+            if any(
+                member.contact_hour_limit is not None
+                for member in inp.faculty
+                if member.faculty_id in inp.qualified_for(section)
+            )
+        }
+    if family == TERM_GRID:
+        term = inp.term
+        grid_bites = bool(term.holidays) or any(
+            slot_end - slot_start < section.session_minutes
+            for section in sections
+            for slot_start, slot_end in term.slots_per_day_minutes
+        )
+        if not grid_bites and all(
+            section.meetings_per_week <= len(term.teaching_days) for section in sections
+        ):
+            return set()
+        return {section.section_id for section in sections}
+    return set()
+
+
+def _affected_sections(inp: SolveInput, families: Iterable[str]) -> list[SectionRequirement]:
+    """The sections caught in the conflict; all of them if none can be singled out."""
+    ids: set[str] = set()
+    for family in families:
+        ids |= _family_participants(inp, family)
+    picked = [section for section in inp.sections if section.section_id in ids]
+    return picked or list(inp.sections)
+
+
+def _diagnose(inp: SolveInput) -> tuple[Diagnostic, list[SectionRequirement]]:
+    """A minimal-relaxation pass over the hard constraint families.
+
+    If relaxing every relaxable family still leaves a section unplaceable, the
+    instance lacks a resource outright and the structural conflicts are named.
+    Otherwise a deletion pass finds a minimal set of families whose relaxation
+    makes the term schedulable: relaxing exactly those, and no fewer, is the
+    minimum relaxation, and they are the conflicting constraints.
+    """
+    if not _is_feasible(inp, frozenset(RELAXABLE_FAMILIES)):
+        conflicts = _structural_conflicts(inp)
+        affected = list(inp.sections)
+        return (
+            Diagnostic(
+                conflicting_constraints=conflicts,
+                affected_courses=_courses(affected),
+                minimum_relaxations=[f"relax {name}" for name in conflicts],
+            ),
+            affected,
+        )
+
+    relaxed = list(RELAXABLE_FAMILIES)
+    index = 0
+    while index < len(relaxed):
+        trial = frozenset(relaxed[:index] + relaxed[index + 1 :])
+        if _is_feasible(inp, trial):
+            relaxed = relaxed[:index] + relaxed[index + 1 :]  # this family is not needed
+        else:
+            index += 1  # without this family relaxed the term stays infeasible
+    affected = _affected_sections(inp, relaxed)
+    return (
+        Diagnostic(
+            conflicting_constraints=list(relaxed),
+            affected_courses=_courses(affected),
+            minimum_relaxations=[f"relax {name}" for name in relaxed],
+        ),
+        affected,
+    )
+
+
+def _infeasible(inp: SolveInput, started: float) -> SolveOutput:
+    diagnostic, affected = _diagnose(inp)
+    metrics = SolveMetrics(
+        hard_violations=0,
+        soft_penalty=0.0,
+        overloads=[],
+        drift=None,
+        unmet=[
+            Unmet(
+                section_id=section.section_id,
+                course_id=section.course_id,
+                reason="no feasible placement",
+            )
+            for section in affected
+        ],
+        runtime_seconds=time.perf_counter() - started,
+        proven_optimal=None,
+    )
+    return SolveOutput(
+        status="INFEASIBLE", assignment=None, metrics=metrics, diagnostic=diagnostic
+    )
+
+
+# --- the kernel's one entry point --------------------------------------------------
+
+
+def solve(inp: SolveInput, *, measurement: bool = False) -> SolveOutput:
+    """Timetable one term: a verified schedule, or a diagnostic when impossible.
+
+    `measurement=True` marks a run whose `runtime_seconds` and `proven_optimal`
+    are the measurement: CP-SAT runs single-worker, with a fixed seed and no
+    time limit, which ordinary runs share so every mode solves an input the
+    same way.
+    """
+    started = time.perf_counter()
+    if not inp.sections:
+        return SolveOutput(
+            status="FEASIBLE",
+            assignment={},
+            metrics=SolveMetrics(
+                hard_violations=0,
+                soft_penalty=0.0,
+                runtime_seconds=time.perf_counter() - started,
+                proven_optimal=True,
+            ),
+        )
+
+    built = _build(inp)
+    if built is None:
+        return _infeasible(inp, started)
+
+    status, solver = _run(built, measurement=measurement)
+    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        assignment = _extract(built, solver)
+        if not _verify(inp, assignment):
+            overloads = _overloads(inp, built, solver)
+            return SolveOutput(
+                status="FEASIBLE",
+                assignment=assignment,
+                metrics=SolveMetrics(
+                    hard_violations=0,
+                    soft_penalty=_soft_penalty(built, solver, overloads),
+                    overloads=overloads,
+                    drift=None,
+                    unmet=[],
+                    runtime_seconds=time.perf_counter() - started,
+                    proven_optimal=status == cp_model.OPTIMAL,
+                ),
+            )
+        # A schedule that breaks a hard constraint is never presented as valid.
+    if status == cp_model.INFEASIBLE or status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return _infeasible(inp, started)
+
+    # UNKNOWN: reachable only if the search was cancelled from outside.
+    return SolveOutput(
+        status="CANCELLED",
+        assignment=None,
+        metrics=SolveMetrics(
+            hard_violations=0,
+            soft_penalty=0.0,
+            runtime_seconds=time.perf_counter() - started,
+            proven_optimal=None,
+        ),
+    )
