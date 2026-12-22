@@ -136,6 +136,10 @@ def test_the_preview_quantifies_the_clash_the_hand_edit_resolves(client, registr
     assert preview["overloads"] == []
     assert preview["diagnostic"] is None
     assert preview["soft_penalty"] >= 0
+    # The preview carries the same solver-derived components as an option's report.
+    assert preview["unmet_demand"] == []  # the pinned projection seats everyone
+    assert preview["unplaced_sections"] == []
+    assert preview["preference_violations"] == 0  # the pinned setup states no preference
 
 
 def test_the_edit_is_stored_as_an_unapproved_proposal_derived_from_the_approved_one(

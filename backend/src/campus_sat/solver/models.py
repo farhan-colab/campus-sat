@@ -318,6 +318,20 @@ class DriftKind(StrEnum):
     DAY_CHANGE = "DAY_CHANGE"
 
 
+def drift_kind(reference: Placement, place: Placement) -> DriftKind | None:
+    """How a placement moved from its reference; None when only room/faculty did.
+
+    This is the one drift rule: the kernel uses it to price and report drift and
+    the impact report uses it to diff an assignment against the schedule it
+    replaces, so the two can never disagree.
+    """
+    if set(place.days) != set(reference.days):
+        return DriftKind.DAY_CHANGE
+    if (place.start_min, place.end_min) != (reference.start_min, reference.end_min):
+        return DriftKind.TIME_SHIFT
+    return None
+
+
 class DriftSummary(_Model):
     """Drift of a new schedule against the schedule it replaces (the provisional).
 
@@ -343,6 +357,11 @@ class SolveMetrics(_Model):
     overloads: list[Overload] = Field(default_factory=list)
     drift: DriftSummary | None = None
     unmet: list[Unmet] = Field(default_factory=list)
+    #: Meetings placed on a day their faculty member did not prefer (a faculty
+    #: preference violation). Reported on its own so a reader can see how much of
+    #: the blended `soft_penalty` is faculty preferences; priced at
+    #: `ObjectiveWeights.preference` per violation.
+    preference_violations: int = 0
     runtime_seconds: float
     #: True when CP-SAT proved the schedule optimal, False when it is merely
     #: feasible, None when there is no schedule (infeasible or cancelled).

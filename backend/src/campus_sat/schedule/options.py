@@ -125,10 +125,12 @@ def generate_option(
             metrics=output.metrics,
             diagnostic=output.diagnostic,
             exceptions=output.exceptions,
+            unmet_demand=inputs.unmet_demand,
             section_count=len(proposed.sections),
             rooms=solve_input.rooms,
             building_by_room=inputs.room_buildings,
             grid=solve_input.term,
+            drift=output.metrics.drift,
         )
         proposal = create_proposal(
             session,
@@ -158,6 +160,7 @@ def generate_option(
         unresolved_exceptions=[
             exception for exception in output.exceptions if not exception.resolved
         ],
+        unmet_demand=inputs.unmet_demand,
     )
     return ScheduleOption(
         option_id=option_id_for(inputs.term_id, profile.id, None),

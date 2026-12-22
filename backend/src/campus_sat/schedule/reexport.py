@@ -63,6 +63,7 @@ from campus_sat.export.service import create_proposal
 from campus_sat.ib.adapter import IBAdapter
 from campus_sat.ib.contracts import EnrollmentDTO, RoomDTO, SectionKey, SectionWriteDTO
 from campus_sat.rbac.capabilities import Actor
+from campus_sat.schedule.impact import UnmetDemand, projection_unmet_demand
 from campus_sat.schedule.versions import (
     ImpactReport,
     ProposalStatus,
@@ -359,6 +360,10 @@ class ReoptimisationInputs:
     overrides and enrolled students, the drift reference and the Registrar's
     day-change exemptions. A weight profile runs this same input with its own
     weights, so an options comparison differs only by the profile.
+
+    `unmet_demand` is the pinned projection's own per-course unmet demand (no
+    solve produces it), so every impact report built from these inputs carries
+    what the projection says is left without a seat.
     """
 
     term_id: str
@@ -374,6 +379,8 @@ class ReoptimisationInputs:
     overrides: list[OverrideEnrollment]
     #: Room id -> building, for the impact report's utilisation by building.
     room_buildings: dict[str, str]
+    #: The pinned projection's unmet demand, per course and tier.
+    unmet_demand: list[UnmetDemand]
 
 
 def _inputs_for(
@@ -416,6 +423,7 @@ def _inputs_for(
         students=students,
         overrides=overrides,
         room_buildings=room_buildings(snapshot),
+        unmet_demand=projection_unmet_demand(projection.payload),
     )
 
 
@@ -532,6 +540,7 @@ def reoptimise(
         section_count=len(proposed.sections),
         resolved_exceptions=resolved,
         unresolved_exceptions=unresolved,
+        unmet_demand=inputs.unmet_demand,
     )
     proposal = create_proposal(
         session,

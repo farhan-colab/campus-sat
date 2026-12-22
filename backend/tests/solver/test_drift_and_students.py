@@ -17,6 +17,7 @@ The properties the re-optimisation workflow relies on are:
 from __future__ import annotations
 
 import campus_sat.solver.kernel as kernel
+from campus_sat.schedule.impact import compute_impact
 from campus_sat.solver.kernel import DRIFT_RULES, STUDENT_NO_CLASH, solve
 from campus_sat.solver.models import (
     DriftKind,
@@ -30,6 +31,7 @@ from campus_sat.solver.models import (
     StudentEnrollment,
     TermGrid,
     Unavailability,
+    drift_kind,
 )
 
 #: One teaching slot per day, so a section's only freedom is its day.
@@ -330,3 +332,60 @@ def test_the_drift_penalty_keeps_a_section_on_its_reference_day():
 
     # No reference schedule means no drift to report at all.
     assert solve(instance(None)).metrics.drift is None
+
+
+# --- one drift rule, shared by the kernel and the impact report --------------------
+
+
+def test_the_drift_predicate_beside_drift_kind_is_the_one_rule():
+    """`drift_kind` is the single predicate both the kernel and reports use."""
+    reference = placement(start_min=480, end_min=540)
+
+    assert drift_kind(reference, reference) is None  # nothing changed
+    assert drift_kind(reference, reference.model_copy(update={"room_id": "R9"})) is None
+    assert drift_kind(reference, reference.model_copy(update={"faculty_id": "F9"})) is None
+    assert (
+        drift_kind(reference, reference.model_copy(update={"start_min": 540, "end_min": 600}))
+        is DriftKind.TIME_SHIFT
+    )
+    assert (
+        drift_kind(reference, reference.model_copy(update={"days": ["TUE"]}))
+        is DriftKind.DAY_CHANGE
+    )
+
+
+def test_the_impact_report_diffs_drift_with_the_kernels_own_rule():
+    """The report's diff and `metrics.drift` are the same rule, so they cannot diverge."""
+    instance = SolveInput(
+        term=TermGrid(days=["MON", "TUE"], slots_per_day_minutes=ONE_SLOT),
+        sections=[
+            SectionRequirement(section_id="S1", course_id="C1", session_minutes=60)
+        ],
+        rooms=[Room(room_id="R1", capacity=30, room_type="LECTURE")],
+        faculty=[
+            Faculty(
+                faculty_id="F1",
+                qualified_courses=["C1"],
+                unavailable=[Unavailability(day="MON", start_min=480, end_min=600)],
+            )
+        ],
+        drift_reference={"S1": placement()},
+        enrolled_students=[
+            StudentEnrollment(student_id="S77", section_ids=["S1"]),
+            StudentEnrollment(student_id="S-01", section_ids=["S1"]),
+        ],
+        allow_day_changes_for=["S1"],
+    )
+    out = solve(instance)
+    assert out.status == "FEASIBLE"
+    assert out.metrics.drift == DriftSummary(
+        sections_moved={"S1": DriftKind.DAY_CHANGE}, students_affected=2
+    )
+
+    report = compute_impact(
+        reference=instance.drift_reference,
+        option=out.assignment,
+        students=instance.enrolled_students,
+        metrics=out.metrics,
+    )
+    assert report.drift == out.metrics.drift

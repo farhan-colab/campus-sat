@@ -30,6 +30,8 @@ Pure kernel: no database, no HTTP, no PeopleSoft. It guarantees:
   weights a schedule is scored with (a named weight profile's numbers), so two
   profiles over the same term can score - and choose - different schedules. An
   input without weights is scored with the Phase 1 defaults below, unchanged.
+  The faculty-preference component of that blended score is reported on its own
+  as `SolveMetrics.preference_violations`.
 
 Modelling: one boolean `x[section, room, faculty, day_slot]` per candidate
 placement (a section's `meetings_per_week` days share one start/end time).
@@ -62,6 +64,7 @@ from campus_sat.solver.models import (
     SolveOutput,
     TermGrid,
     Unmet,
+    drift_kind,
 )
 
 # --- configuration -------------------------------------------------------------
@@ -218,15 +221,6 @@ def _drift_session_patterns(
     ]
 
 
-def _drift_kind(reference: Placement, place: Placement) -> DriftKind | None:
-    """How a placement moved from its reference; None when only room/faculty did."""
-    if set(place.days) != set(reference.days):
-        return DriftKind.DAY_CHANGE
-    if (place.start_min, place.end_min) != (reference.start_min, reference.end_min):
-        return DriftKind.TIME_SHIFT
-    return None
-
-
 def _drift_cost(
     reference: Placement | None,
     days: tuple[str, ...],
@@ -238,7 +232,7 @@ def _drift_cost(
     """The soft drift a candidate costs: its kind's weight x the students in it."""
     if reference is None or students < 1:
         return 0
-    moved = _drift_kind(
+    moved = drift_kind(
         reference,
         Placement(
             room_id=reference.room_id,
@@ -740,7 +734,7 @@ def _drift(inp: SolveInput, assignment: dict[str, Placement]) -> DriftSummary | 
         place = assignment.get(section_id)
         if place is None:
             continue
-        kind = _drift_kind(inp.drift_reference[section_id], place)
+        kind = drift_kind(inp.drift_reference[section_id], place)
         if kind is None:
             continue
         moved[section_id] = kind
@@ -771,6 +765,24 @@ def _exceptions(
             )
         )
     return exceptions
+
+
+def _preference_violations(inp: SolveInput, assignment: dict[str, Placement]) -> int:
+    """Meetings the schedule puts on a day their faculty member did not prefer.
+
+    The same count `_candidate_cost` prices at `ObjectiveWeights.preference` per
+    meeting, itemised so a reader can see the faculty-preference component of
+    the blended soft penalty. A faculty member who states no preferred day has
+    no preference to violate.
+    """
+    preferred = {member.faculty_id: set(member.preferred_days) for member in inp.faculty}
+    violations = 0
+    for place in assignment.values():
+        wanted = preferred.get(place.faculty_id)
+        if not wanted:
+            continue
+        violations += sum(1 for day in place.days if day not in wanted)
+    return violations
 
 
 def _soft_penalty(
@@ -1054,6 +1066,7 @@ def solve(inp: SolveInput, *, measurement: bool = False) -> SolveOutput:
                 overloads=overloads,
                 drift=_drift(inp, assignment),
                 unmet=[],
+                preference_violations=_preference_violations(inp, assignment),
                 runtime_seconds=time.perf_counter() - started,
                 proven_optimal=status == cp_model.OPTIMAL,
             ),

@@ -1,12 +1,13 @@
 """Impact reports: what a schedule option - or a Registrar hand edit - costs.
 
-Every number here comes from the solver: the kernel's own metrics for what the
-solve cost (soft penalty, overloads, unmet demand, diagnostic, the
-Registrar-override exceptions it resolved or left open) and a plain diff of the
-option's assignment against the schedule it replaces for who and what it moves
-(student clashes created or resolved, students/faculty/rooms affected, drift,
-room utilisation by building). Nothing is prose and nothing is invented: a
-report that cannot be computed from a solve or a diff stays at zero.
+Every number here comes from the solver or from the pinned projection: the
+kernel's own metrics for what the solve cost (soft penalty, its itemised faculty
+preference violations, overloads, diagnostic, the Registrar-override exceptions
+it resolved or left open), the projection's per-course unmet demand, and a
+plain diff of the option's assignment against the schedule it replaces for who
+and what it moves (student clashes created or resolved, students/faculty/rooms
+affected, drift, room utilisation by building). Nothing is prose and nothing is
+invented: a report that cannot be computed from a solve or a diff stays at zero.
 """
 
 from __future__ import annotations
@@ -28,7 +29,49 @@ from campus_sat.solver.models import (
     StudentEnrollment,
     TermGrid,
     Unmet,
+    drift_kind,
 )
+
+
+class UnmetDemand(BaseModel):
+    """One course's projected demand its projected sections cannot seat.
+
+    Read from the pinned projection's per-course `unmet_by_tier` (PRD §7.3), so
+    an option's impact report says what the projection says is left without a
+    seat - not the kernel's list of sections it could not place, which is a
+    different thing (`ImpactReport.unplaced_sections`).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    course_id: str
+    #: Demand tier -> students that tier could not seat.
+    unmet_by_tier: dict[str, int] = Field(default_factory=dict)
+
+    @computed_field
+    @property
+    def students(self) -> int:
+        """How many students of every tier the projection leaves unseated."""
+        return sum(self.unmet_by_tier.values())
+
+
+def projection_unmet_demand(payload: Mapping | None) -> list[UnmetDemand]:
+    """The unmet demand a pinned projection's payload carries, by course.
+
+    `payload` is a `ProjectionVersion.payload`: `courses[course_id].unmet_by_tier`
+    is the tier-allocated demand its projected sections cannot seat. A course
+    whose projected sections seat everyone carries no entry.
+    """
+    courses = (payload or {}).get("courses") or {}
+    unmet: list[UnmetDemand] = []
+    for course_id in sorted(courses):
+        by_tier = courses[course_id].get("unmet_by_tier") or {}
+        unseated = {
+            str(tier): int(count) for tier, count in by_tier.items() if int(count) > 0
+        }
+        if unseated:
+            unmet.append(UnmetDemand(course_id=course_id, unmet_by_tier=unseated))
+    return unmet
 
 
 class ImpactReport(BaseModel):
@@ -37,10 +80,14 @@ class ImpactReport(BaseModel):
     Two halves, both solver-derived:
 
     - **what the solve cost**: `section_count`, `hard_violations`,
-      `soft_penalty`, `overloads`, `unmet_demand`, `diagnostic` and the
-      Registrar-override enrolment exceptions `resolved_exceptions` /
-      `unresolved_exceptions` (with their counts `exceptions_resolved` /
-      `exceptions_unresolved`), straight from the kernel's metrics; and
+      `soft_penalty` with its itemised `preference_violations` (meetings placed
+      on a day their faculty member did not prefer), `overloads`,
+      `unplaced_sections` (the kernel's own list of sections it could not
+      place), `diagnostic` and the Registrar-override enrolment exceptions
+      `resolved_exceptions` / `unresolved_exceptions` (with their counts
+      `exceptions_resolved` / `exceptions_unresolved`), straight from the
+      kernel's metrics; plus `unmet_demand`, the pinned projection's per-course
+      demand its projected sections cannot seat; and
     - **what it changes**: `clashes_created` / `clashes_resolved` (student
       section pairs), `students_affected` (students holding a section whose
       teaching pattern moved, or whose clash status changed), `faculty_affected`
@@ -60,8 +107,14 @@ class ImpactReport(BaseModel):
     section_count: int = 0
     hard_violations: int = 0
     soft_penalty: float = 0.0
+    #: Meetings on a day their faculty member did not prefer (priced inside
+    #: `soft_penalty`; reported on its own so a reader can see how many).
+    preference_violations: int = 0
     overloads: list[Overload] = Field(default_factory=list)
-    unmet_demand: list[Unmet] = Field(default_factory=list)
+    #: Sections the kernel could not place (filled on an infeasible solve only).
+    unplaced_sections: list[Unmet] = Field(default_factory=list)
+    #: Demand the pinned projection's sections cannot seat, per course and tier.
+    unmet_demand: list[UnmetDemand] = Field(default_factory=list)
     diagnostic: Diagnostic | None = None
 
     # --- what it changes (diff against the schedule it replaces) ----------------
@@ -99,11 +152,14 @@ class ImpactReport(BaseModel):
         section_count: int = 0,
         resolved_exceptions: list[OverrideException] | None = None,
         unresolved_exceptions: list[OverrideException] | None = None,
+        unmet_demand: Iterable[UnmetDemand] = (),
     ) -> ImpactReport:
         """The report for a solve outcome (metrics JSON or model) on its own.
 
         No diff: this is the minimal report a proposal carries from the solver's
         metrics and diagnostic alone. `compute_impact` adds the diffed half.
+        `unmet_demand` is the pinned projection's unmet demand, which no solve
+        can produce: pass it in from the projection the solve was pinned to.
         """
         parsed_metrics = _coerce(SolveMetrics, metrics)
         parsed_diagnostic = _coerce(Diagnostic, diagnostic)
@@ -111,16 +167,22 @@ class ImpactReport(BaseModel):
             "resolved_exceptions": list(resolved_exceptions or []),
             "unresolved_exceptions": list(unresolved_exceptions or []),
         }
+        unmet = list(unmet_demand)
         if parsed_metrics is None:
             return cls(
-                section_count=section_count, diagnostic=parsed_diagnostic, **exceptions
+                section_count=section_count,
+                diagnostic=parsed_diagnostic,
+                unmet_demand=unmet,
+                **exceptions,
             )
         return cls(
             section_count=section_count,
             hard_violations=parsed_metrics.hard_violations,
             soft_penalty=parsed_metrics.soft_penalty,
+            preference_violations=parsed_metrics.preference_violations,
             overloads=list(parsed_metrics.overloads),
-            unmet_demand=list(parsed_metrics.unmet),
+            unplaced_sections=list(parsed_metrics.unmet),
+            unmet_demand=unmet,
             diagnostic=parsed_diagnostic,
             drift=parsed_metrics.drift,
             **exceptions,
@@ -144,18 +206,27 @@ def compute_impact(
     metrics: SolveMetrics | None = None,
     diagnostic: Diagnostic | None = None,
     exceptions: Iterable[OverrideException] = (),
+    unmet_demand: Iterable[UnmetDemand] = (),
     section_count: int = 0,
     rooms: Iterable[Room] = (),
     building_by_room: Mapping[str, str] | None = None,
     grid: TermGrid | None = None,
+    drift: DriftSummary | None = None,
 ) -> ImpactReport:
     """The full impact report of `option` against the `reference` schedule.
 
     `reference` is the schedule the option replaces, keyed by kernel section id
     (`None` = there is no reference schedule, so the diff half stays at zero).
     The metrics half comes straight from the kernel's `metrics`, `diagnostic`
-    and exceptions; the diff half is computed here from the two placements and
-    the students' enrolled sections.
+    and exceptions; `unmet_demand` is the pinned projection's unmet demand (no
+    solve produces it) and the diff half is computed here from the two
+    placements and the students' enrolled sections.
+
+    `drift` is the kernel's own drift summary when it measured this same
+    `reference` (a solver-produced option takes `metrics.drift`); left as None,
+    the report diffs the two placements with the kernel's own `drift_kind`
+    rule, which is what a hand edit - measured against the schedule in force,
+    not against the re-solve's own fixed placements - needs.
     """
     enrolled = list(students)
     exceptions = list(exceptions)
@@ -164,7 +235,7 @@ def compute_impact(
 
     if reference is None:
         clashes_created = clashes_resolved = 0
-        drift: DriftSummary | None = None
+        drift_summary: DriftSummary | None = drift
         moved_sections: set[str] = set()
         students_touched: set[str] = set()
     else:
@@ -191,7 +262,7 @@ def compute_impact(
             for section_id in set(before) | set(option)
             if _moved(before.get(section_id), option.get(section_id))
         }
-        drift = _drift(before, option, enrolled)
+        drift_summary = drift if drift is not None else _drift(before, option, enrolled)
         students_touched = clash_changed | {
             student.student_id
             for student in enrolled
@@ -212,8 +283,12 @@ def compute_impact(
         section_count=section_count,
         hard_violations=parsed_metrics.hard_violations if parsed_metrics else 0,
         soft_penalty=parsed_metrics.soft_penalty if parsed_metrics else 0.0,
+        preference_violations=(
+            parsed_metrics.preference_violations if parsed_metrics else 0
+        ),
         overloads=list(parsed_metrics.overloads) if parsed_metrics else [],
-        unmet_demand=list(parsed_metrics.unmet) if parsed_metrics else [],
+        unplaced_sections=list(parsed_metrics.unmet) if parsed_metrics else [],
+        unmet_demand=list(unmet_demand),
         diagnostic=_coerce(Diagnostic, diagnostic),
         clashes_created=clashes_created,
         clashes_resolved=clashes_resolved,
@@ -223,7 +298,7 @@ def compute_impact(
         utilisation_by_building=_utilisation_by_building(
             option, rooms, buildings, grid
         ),
-        drift=drift,
+        drift=drift_summary,
         resolved_exceptions=resolved,
         unresolved_exceptions=unresolved,
     )
@@ -246,16 +321,7 @@ def _moved(before: Placement | None, after: Placement | None) -> bool:
     """
     if before is None or after is None:
         return before is not after
-    return _move_kind(before, after) is not None
-
-
-def _move_kind(reference: Placement, place: Placement) -> DriftKind | None:
-    """How a placement moved from its reference; None when only room/faculty did."""
-    if set(place.days) != set(reference.days):
-        return DriftKind.DAY_CHANGE
-    if (place.start_min, place.end_min) != (reference.start_min, reference.end_min):
-        return DriftKind.TIME_SHIFT
-    return None
+    return drift_kind(before, after) is not None
 
 
 def _drift(
@@ -265,10 +331,10 @@ def _drift(
 ) -> DriftSummary:
     """What the option moved against its reference, and who it touches.
 
-    The kernel's drift rule: a different set of teaching days is a `DAY_CHANGE`,
-    a moved start time on the same days a `TIME_SHIFT`, and a room or faculty
-    change is not movement (PRD §4). The students affected are the distinct
-    students enrolled in a moved section.
+    The kernel's drift rule (`solver.models.drift_kind`): a different set of
+    teaching days is a `DAY_CHANGE`, a moved start time on the same days a
+    `TIME_SHIFT`, and a room or faculty change is not movement (PRD §4). The
+    students affected are the distinct students enrolled in a moved section.
     """
     students_by_section: dict[str, set[str]] = defaultdict(set)
     for student in enrolled:
@@ -280,7 +346,7 @@ def _drift(
         place = option.get(section_id)
         if place is None:
             continue
-        kind = _move_kind(before[section_id], place)
+        kind = drift_kind(before[section_id], place)
         if kind is None:
             continue
         moved[section_id] = kind

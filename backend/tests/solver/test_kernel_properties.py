@@ -561,3 +561,78 @@ def test_faculty_overlap_conflict_is_diagnosed():
     assert out.status == "INFEASIBLE"
     assert FACULTY_NO_OVERLAP in out.diagnostic.conflicting_constraints
     assert set(out.diagnostic.affected_courses) == {"C1", "C2"}
+
+
+# --- faculty preferences: the itemised soft component -----------------------------
+
+
+def test_a_meeting_on_a_non_preferred_day_is_itemised_on_the_metrics():
+    """F1 prefers MON; MON is blocked, so the only placement is on TUE."""
+    instance = SolveInput(
+        term=TermGrid(days=["MON", "TUE"], slots_per_day_minutes=[(480, 600)]),
+        sections=[
+            SectionRequirement(section_id="S1", course_id="C1", session_minutes=60)
+        ],
+        rooms=[Room(room_id="R1", capacity=30, room_type="LECTURE")],
+        faculty=[
+            Faculty(
+                faculty_id="F1",
+                qualified_courses=["C1"],
+                preferred_days=["MON"],
+                unavailable=[Unavailability(day="MON", start_min=480, end_min=600)],
+            )
+        ],
+    )
+    out = solve(instance)
+
+    assert out.status == "FEASIBLE"
+    assert out.assignment["S1"].days == ["TUE"]
+    assert out.metrics.preference_violations == 1
+    # The preference component is priced at the weight the kernel already uses.
+    assert out.metrics.soft_penalty == kernel.PREFERENCE_WEIGHT
+
+    # The preferred day available: nothing is violated, nothing is priced.
+    open_day = instance.model_copy(
+        update={"faculty": [instance.faculty[0].model_copy(update={"unavailable": []})]}
+    )
+    kept = solve(open_day)
+    assert kept.assignment["S1"].days == ["MON"]
+    assert kept.metrics.preference_violations == 0
+    assert kept.metrics.soft_penalty == 0.0
+
+    # A faculty member who states no preference has no preference to violate.
+    silent = instance.model_copy(
+        update={"faculty": [instance.faculty[0].model_copy(update={"preferred_days": []})]}
+    )
+    assert solve(silent).metrics.preference_violations == 0
+
+
+def test_every_non_preferred_meeting_counts_not_every_section():
+    """Two meetings of one section off its preferred day are two violations."""
+    instance = SolveInput(
+        term=TermGrid(days=["MON", "TUE", "WED"], slots_per_day_minutes=[(480, 600)]),
+        sections=[
+            SectionRequirement(
+                section_id="S1", course_id="C1", meetings_per_week=2, session_minutes=60
+            )
+        ],
+        rooms=[Room(room_id="R1", capacity=30, room_type="LECTURE")],
+        faculty=[
+            Faculty(
+                faculty_id="F1",
+                qualified_courses=["C1"],
+                preferred_days=["MON"],
+                unavailable=[Unavailability(day="MON", start_min=0, end_min=1440)],
+            )
+        ],
+    )
+    out = solve(instance)
+
+    assert out.status == "FEASIBLE"
+    assert out.assignment["S1"].days == ["TUE", "WED"]  # MON is blocked outright
+    assert out.metrics.preference_violations == 2  # both meetings are off the preference
+    # Priced as the kernel always priced it: two preference meetings plus the
+    # spread term for the consecutive TUE/WED pair.
+    assert out.metrics.soft_penalty == (
+        2 * kernel.PREFERENCE_WEIGHT + kernel.SPREAD_WEIGHT
+    )

@@ -15,10 +15,14 @@ drift the impact report must quantify exactly.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 
+from campus_sat.db.models import ProjectionVersion
 from campus_sat.ib.contracts import EnrollmentDTO
 from campus_sat.ib.fake_ib import TermFixture
+from campus_sat.schedule.impact import ImpactReport, compute_impact
 from campus_sat.solver.kernel import CONTACT_HOURS
+from campus_sat.solver.models import SolveMetrics
 from tests.fixtures.options_fixture import (
     TERM_ID,
     PreparedTerm,
@@ -78,6 +82,33 @@ def snapshot2_with_known_clash(
             EnrollmentDTO(student_id="S-03", course_id="CHEM-101", section="001"),
             EnrollmentDTO(student_id="S-03", course_id="CHEM-101", section="002"),
         ],
+    )
+
+
+@pytest.fixture()
+def snapshot2_with_unmet_demand(
+    session_factory, client, registrar, term_fixture
+) -> PreparedTerm:
+    """The projection budgets one CHEM-101 section for twelve students.
+
+    Six seats against twelve eligible students: the pinned projection carries six
+    students of unmet demand for CHEM-101, and MATH-101 (two sections, twelve
+    seats) carries none. The provisional schedule still holds its four sections.
+    """
+    return prepare_term(
+        session_factory,
+        client,
+        registrar,
+        term_fixture,
+        plan=options_plan(),
+        enrollments=[
+            EnrollmentDTO(student_id="S-01", course_id="CHEM-101", section="002"),
+            EnrollmentDTO(student_id="S-02", course_id="CHEM-101", section="002"),
+            EnrollmentDTO(student_id="S-03", course_id="CHEM-101", section="001"),
+            EnrollmentDTO(student_id="S-04", course_id="MATH-101", section="001"),
+            EnrollmentDTO(student_id="S-05", course_id="MATH-101", section="002"),
+        ],
+        instructor_capacity={"CHEM-101": 1},
     )
 
 
@@ -271,3 +302,59 @@ def test_balanced_is_a_built_in_profile(client, registrar, snapshot2):
     options = generate(client, registrar, profile_ids=("balanced",))
     assert options["balanced"]["profile_id"] == "balanced"
     assert options["balanced"]["option_id"]
+
+
+# --- the spec's unmet demand, carried from the projection ---------------------------
+
+
+def test_a_fully_seated_projection_reports_no_unmet_demand(client, registrar, snapshot2):
+    impact = first_option(client, registrar)["impact"]
+    # Twelve students, two sections of six seats per course: nothing unmet.
+    assert impact["unmet_demand"] == []
+    assert impact["unplaced_sections"] == []
+
+
+def test_the_projections_unmet_demand_is_carried_on_a_feasible_options_impact(
+    client, registrar, snapshot2_with_unmet_demand, session_factory
+):
+    """The pinned projection's unmet demand, not the kernel's (always empty) one."""
+    with session_factory() as session:
+        projection = session.scalar(
+            select(ProjectionVersion)
+            .where(ProjectionVersion.term_id == TERM_ID)
+            .order_by(ProjectionVersion.version.desc())
+            .limit(1)
+        )
+        pinned = projection.payload["courses"]["CHEM-101"]["unmet_by_tier"]
+
+    impact = first_option(client, registrar)["impact"]
+    assert impact["unmet_demand"] == [
+        {"course_id": "CHEM-101", "unmet_by_tier": pinned, "students": 6}
+    ]
+    assert sum(pinned.values()) == 6  # one section's six seats against twelve students
+    assert impact["unplaced_sections"] == []  # the kernel placed every section
+
+
+# --- the spec's faculty preference violations, itemised ----------------------------
+
+
+def test_the_report_itemises_the_preference_violations_the_kernel_prices():
+    """The kernel's preference component is surfaced, not buried in the blend."""
+    metrics = SolveMetrics(
+        hard_violations=0,
+        soft_penalty=3.0,
+        runtime_seconds=0.0,
+        preference_violations=2,
+    )
+    assert ImpactReport.from_solve(metrics).preference_violations == 2
+    report = compute_impact(reference=None, option={}, metrics=metrics)
+    assert report.preference_violations == 2
+
+
+def test_an_option_impact_report_carries_the_preference_violation_count(
+    client, registrar, snapshot2
+):
+    # The Phase 1 pinned setup publishes no preferred teaching days, so the
+    # kernel reports none - the field is on the contract either way.
+    impact = first_option(client, registrar)["impact"]
+    assert impact["preference_violations"] == 0
