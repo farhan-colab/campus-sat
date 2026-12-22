@@ -118,6 +118,20 @@ Tracked register of **Minor** findings deferred from per-task reviews (see `2026
 | T7-11 | 7 | `tests/workflow/test_reoptimisation.py` | Two long lines in the brief's test | open |
 | T7-12 | 7 | `tests/solver/test_kernel_properties.py` | Randomised strategy draws enrolments but no `drift_reference` | open |
 | T7-13 | 7 | report | Report claims 12 solver tests; 10 exist | open |
+| T8-01 | 8 | `tests/workflow/test_options_impact.py` | Tautological utilisation assertion (`sum(...) >= 0`); utilisation effectively unasserted | open |
+| T8-02 | 8 | `schedule/options.py` | `CANCELLED` kernel status reported as `INFEASIBLE` with `diagnostic=None` (latent; no cancel hook on this path) | open |
+| T8-03 | 8 | `schedule/exception_editor.py` | 692-line file mixing request model, ORM table, service and kernel-input synthesis | open |
+| T8-04 | 8 | `schedule/exception_editor.py` | Empty `edits` refusal is the only unaudited refusal path | open |
+| T8-05 | 8 | `api/options.py` | Broad `except KeyError` → 404 unknown term (also catches internal KeyErrors) | open |
+| T8-06 | 8 | `schedule/impact.py` | Reusing name `unmet_demand` for different type relabels legacy stored impact JSON | open |
+| T8-07 | 8 | `schedule/impact.py` | `_drift` skips removed sections while `moved_sections` counts them (two predicates disagree) | open |
+| T8-08 | 8 | `schedule/options.py` | Empty `profile_ids` returns `{}` silently (only direct callers; API enforces min_length=1) | open |
+| T8-09 | 8 | `config/weight_profiles.py` | 105-char line in `allows_overload` | open |
+| T8-10 | 8 | `config/weight_profiles.py` | Weight profiles are global built-ins, not per-institute config (deferred to Task 10) | open |
+| T8-11 | 8 | `schedule/exception_editor.py` | Diagnostic families from synthetic local re-solve may name constraints the edit itself introduced | open |
+| T8-12 | 8 | `schedule/options.py` | Profiles can produce identical schedules when an unresolved override pair dominates and grid offers no legal move | open |
+| T8-13 | 8 | `setup/validation.py` / `solver/job_runner.py` | `preference_violations` always 0 through the workflow seam: preferred days never published/pinned | open |
+| T8-14 | 8 | `schedule/versions.py` | Module docstring still lists kernel "unmet demand" in ImpactReport (now `unplaced_sections` / projection demand) | open |
 
 ## Review-ruled follow-ups (not minors)
 
