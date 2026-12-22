@@ -134,6 +134,34 @@ class OverrideEnrollment(_Model):
     enrolled: int
 
 
+class StudentEnrollment(_Model):
+    """The sections one student is enrolled in, from the enrolment-phase snapshot.
+
+    `override_sections` are the sections the Registrar force-enrolled the
+    student into (a Registrar-override enrolment, PRD §8.3). A pair of the
+    student's sections that includes one of those is a Registrar-override
+    exception: the kernel resolves it or reports it unresolved, and never treats
+    the clash as a valid schedule.
+    """
+
+    student_id: str
+    section_ids: list[SectionId] = Field(default_factory=list)
+    override_sections: list[SectionId] = Field(default_factory=list)
+
+
+class OverrideException(_Model):
+    """One Registrar-override enrolment pair, and what the kernel did with it.
+
+    `sections` is the pair of sections the student holds at once; `resolved` is
+    True when the schedule the kernel emitted gives them non-overlapping
+    placements, False when the pair still clashes and the Registrar must decide.
+    """
+
+    student_id: str
+    sections: list[SectionId]
+    resolved: bool
+
+
 @dataclass(frozen=True)
 class RoomHandle:
     """A room bound to its input; what `SolveInput.room` returns.
@@ -162,6 +190,22 @@ class SolveInput(_Model):
     #: Whether the kernel may exceed a faculty contact-hour limit (at a high
     #: penalty). `False` makes every contact-hour limit hard.
     allow_overload: bool = True
+    #: The students' enrolled sections, from the enrolment-phase snapshot. Two
+    #: sections one student holds may not meet at overlapping times; a pair
+    #: holding a Registrar-override section is the exception the kernel resolves
+    #: or reports (see `StudentEnrollment`).
+    enrolled_students: list[StudentEnrollment] = Field(default_factory=list)
+    #: The placement each section had in the schedule this one replaces (the
+    #: approved provisional), keyed by section id, for drift. `None` = there is
+    #: no reference schedule, so the kernel reports no drift. (The kernel is
+    #: pure: it takes the reference as its own `Placement` shape rather than the
+    #: workflow's `ScheduleAssignment`, which owns the PeopleSoft write fields.)
+    drift_reference: dict[SectionId, Placement] | None = None
+    #: Sections whose day pattern the Registrar has exempted from the
+    #: no-day-change rule. Every other section keeps its reference days.
+    allow_day_changes_for: list[SectionId] = Field(default_factory=list)
+    #: How far a start time may move inside the same day without an exception.
+    drift_window_minutes: int = 60
 
     def section(self, section_id: SectionId) -> SectionRequirement:
         for section in self.sections:
@@ -250,11 +294,20 @@ class DriftKind(StrEnum):
 
 
 class DriftSummary(_Model):
-    """Drift of a new schedule against the previous one.
+    """Drift of a new schedule against the schedule it replaces (the provisional).
 
-    Placeholder for the metrics contract: the kernel solves each term from
-    scratch, so Task 4 reports `None`; Task 7 extends this shape.
+    `sections_moved` maps every section whose meeting pattern moved to its kind:
+    `DAY_CHANGE` when it teaches on a different set of days, `TIME_SHIFT` when
+    the days are the same and the start time moved. Room and faculty changes are
+    free (PRD §4) and so are not movement: `DriftKind.ROOM_CHANGE` and
+    `DriftKind.FACULTY_CHANGE` name them, and neither is drift.
+    `students_affected` counts the distinct students enrolled in a moved
+    section; the drift penalty is per moved section, weighted by each one's
+    students.
     """
+
+    sections_moved: dict[SectionId, DriftKind] = Field(default_factory=dict)
+    students_affected: int = 0
 
 
 class SolveMetrics(_Model):
@@ -292,3 +345,12 @@ class SolveOutput(_Model):
     assignment: dict[SectionId, Placement] | None
     metrics: SolveMetrics
     diagnostic: Diagnostic | None = None
+    #: Every Registrar-override enrolment pair, resolved or not. On an
+    #: INFEASIBLE solve (no schedule exists) every pair is reported unresolved:
+    #: nothing may be taken as resolved without a schedule to check it against.
+    exceptions: list[OverrideException] = Field(default_factory=list)
+
+
+#: `SolveInput.drift_reference` names `Placement`, which is declared below it
+#: with the rest of the output shapes.
+SolveInput.model_rebuild()

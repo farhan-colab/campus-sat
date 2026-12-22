@@ -54,8 +54,20 @@ class RoomDTO(_DTO):
 
 
 class EnrollmentDTO(_DTO):
+    """One student's enrolment in one course, as IB reports it.
+
+    `section` names the section the student sits in, so the enrolment can be
+    attributed to a scheduled section (an enrolment without one cannot).
+    `override` marks a Registrar-override enrolment: a student force-enrolled
+    into a section that clashes with another of their sections (PRD §8.3). An
+    override is an explicit exception the scheduler resolves or reports, never a
+    clash accepted as valid.
+    """
+
     student_id: str
     course_id: str
+    section: str | None = None
+    override: bool = False
 
 
 class FacultyDTO(_DTO):

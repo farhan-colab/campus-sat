@@ -14,7 +14,10 @@ reports), and `parse_section_ref` is its inverse.
 `ImpactReport` here is the minimal report carried by a Phase 1 proposal,
 derived from the solve's metrics and diagnostic; Task 8 computes the full
 impact preview (clashes, affected students/faculty/rooms, utilisation, drift,
-unmet demand). A proposal without an impact report cannot be approved.
+unmet demand). It also carries what re-optimisation has to say: the drift
+against the schedule it replaces and the Registrar-override enrolment
+exceptions, resolved or unresolved. A proposal without an impact report cannot
+be approved.
 """
 
 from __future__ import annotations
@@ -29,7 +32,14 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from campus_sat.db.models import Base, utcnow
 from campus_sat.ib.contracts import SectionKey, SectionWriteDTO
-from campus_sat.solver.models import Diagnostic, Overload, SolveMetrics, Unmet
+from campus_sat.solver.models import (
+    Diagnostic,
+    DriftSummary,
+    Overload,
+    OverrideException,
+    SolveMetrics,
+    Unmet,
+)
 from campus_sat.timeutil import iso_utc
 
 # --- section identity -----------------------------------------------------------
@@ -124,8 +134,11 @@ class ImpactReport(BaseModel):
     """The minimal impact preview a proposal carries before approval.
 
     Derived from the solve's metrics and diagnostic: the section count and the
-    quality figures the Registrar reviewed. Task 8 replaces this with the full
-    impact computation; approval requires *a* report either way.
+    quality figures the Registrar reviewed, plus - for a post-Add/Drop
+    re-optimisation - the drift against the schedule it replaces and every
+    Registrar-override enrolment exception, resolved or unresolved. Task 8
+    replaces this with the full impact computation; approval requires *a* report
+    either way.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -136,6 +149,9 @@ class ImpactReport(BaseModel):
     overloads: list[Overload] = Field(default_factory=list)
     unmet: list[Unmet] = Field(default_factory=list)
     diagnostic: Diagnostic | None = None
+    drift: DriftSummary | None = None
+    resolved_exceptions: list[OverrideException] = Field(default_factory=list)
+    unresolved_exceptions: list[OverrideException] = Field(default_factory=list)
 
     @classmethod
     def from_solve(
@@ -144,12 +160,20 @@ class ImpactReport(BaseModel):
         diagnostic: Diagnostic | dict | None = None,
         *,
         section_count: int = 0,
+        resolved_exceptions: list[OverrideException] | None = None,
+        unresolved_exceptions: list[OverrideException] | None = None,
     ) -> ImpactReport:
         """The minimal report for a solve outcome (metrics JSON or model)."""
         parsed_metrics = _coerce(SolveMetrics, metrics)
         parsed_diagnostic = _coerce(Diagnostic, diagnostic)
+        exceptions = {
+            "resolved_exceptions": list(resolved_exceptions or []),
+            "unresolved_exceptions": list(unresolved_exceptions or []),
+        }
         if parsed_metrics is None:
-            return cls(section_count=section_count, diagnostic=parsed_diagnostic)
+            return cls(
+                section_count=section_count, diagnostic=parsed_diagnostic, **exceptions
+            )
         return cls(
             section_count=section_count,
             hard_violations=parsed_metrics.hard_violations,
@@ -157,6 +181,8 @@ class ImpactReport(BaseModel):
             overloads=list(parsed_metrics.overloads),
             unmet=list(parsed_metrics.unmet),
             diagnostic=parsed_diagnostic,
+            drift=parsed_metrics.drift,
+            **exceptions,
         )
 
 
@@ -316,6 +342,57 @@ def to_version_view(version: ScheduleVersion) -> ScheduleVersionView:
         approved_at=(
             iso_utc(version.approved_at) if version.approved_at is not None else None
         ),
+        sections={section_ref(key): write for key, write in sections.items()},
+        section_count=len(sections),
+    )
+
+
+class ProposalView(BaseModel):
+    """One proposal as the API returns it: its status, drift and exceptions.
+
+    `drift` and the exception lists come from the proposal's impact report, so a
+    reader sees exactly what the Registrar will be shown before approving: what
+    moved against the schedule it replaces, and which Registrar-override
+    enrolment clashes the solver resolved or left for their decision.
+    """
+
+    proposal_id: uuid.UUID
+    term_id: str
+    status: str
+    base_version_id: uuid.UUID | None
+    snapshot_id: uuid.UUID | None
+    requested_by: str
+    approved_by: str | None
+    created_at: str
+    diff: dict = Field(default_factory=dict)
+    drift: DriftSummary | None = None
+    resolved_exceptions: list[OverrideException] = Field(default_factory=list)
+    unresolved_exceptions: list[OverrideException] = Field(default_factory=list)
+    #: The sections the proposal writes, keyed by canonical section reference.
+    sections: dict[str, SectionWriteDTO] = Field(default_factory=dict)
+    section_count: int = 0
+
+
+def to_proposal_view(proposal: ScheduleProposal) -> ProposalView:
+    impact = (
+        ImpactReport.model_validate(proposal.impact_report)
+        if proposal.impact_report
+        else ImpactReport()
+    )
+    sections = proposal.assignment.sections
+    return ProposalView(
+        proposal_id=proposal.id,
+        term_id=proposal.term_id,
+        status=proposal.status,
+        base_version_id=proposal.base_version_id,
+        snapshot_id=proposal.snapshot_id,
+        requested_by=proposal.requested_by,
+        approved_by=proposal.approved_by,
+        created_at=iso_utc(proposal.created_at),
+        diff=dict(proposal.diff or {}),
+        drift=impact.drift,
+        resolved_exceptions=list(impact.resolved_exceptions),
+        unresolved_exceptions=list(impact.unresolved_exceptions),
         sections={section_ref(key): write for key, write in sections.items()},
         section_count=len(sections),
     )

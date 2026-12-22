@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from campus_sat.api.approvals import router as approvals_router
 from campus_sat.api.exports import router as exports_router
 from campus_sat.api.projection import router as projection_router
+from campus_sat.api.reoptimisation import router as reoptimisation_router
 from campus_sat.api.setup import router as setup_router
 from campus_sat.api.snapshots import router as snapshots_router
 from campus_sat.api.solve_jobs import router as solve_jobs_router
@@ -52,6 +53,7 @@ def create_app(
     app.include_router(solve_jobs_router)
     app.include_router(approvals_router)
     app.include_router(exports_router)
+    app.include_router(reoptimisation_router)
     return app
 
 

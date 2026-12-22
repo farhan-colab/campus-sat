@@ -29,6 +29,7 @@ from campus_sat.solver.models import (
     Room,
     SectionRequirement,
     SolveInput,
+    StudentEnrollment,
     TermGrid,
     Unavailability,
 )
@@ -231,6 +232,28 @@ def random_instance(draw) -> SolveInput:
     if len(sections) >= 2 and draw(st.booleans()):
         links.append(ComponentLink(section_ids=[sections[0].section_id, sections[1].section_id]))
 
+    # Enrolments (with Registrar-override flags) so the properties cover the
+    # enrolled-student no-clash rule and the override decision variables too.
+    enrolled_students: list[StudentEnrollment] = []
+    if len(sections) >= 2 and draw(st.booleans()):
+        for index in range(draw(st.integers(1, 2))):
+            held = draw(
+                st.lists(
+                    st.sampled_from(sections),
+                    min_size=1,
+                    max_size=min(len(sections), 3),
+                    unique_by=lambda section: section.section_id,
+                )
+            )
+            held_ids = [section.section_id for section in held]
+            enrolled_students.append(
+                StudentEnrollment(
+                    student_id=f"ST{index}",
+                    section_ids=held_ids,
+                    override_sections=held_ids if draw(st.booleans()) else [],
+                )
+            )
+
     return SolveInput(
         term=TermGrid(days=days, slots_per_day_minutes=slots, holidays=holidays),
         sections=sections,
@@ -238,6 +261,7 @@ def random_instance(draw) -> SolveInput:
         faculty=faculty,
         links=links,
         overrides=overrides,
+        enrolled_students=enrolled_students,
     )
 
 

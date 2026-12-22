@@ -23,10 +23,19 @@ class Base(DeclarativeBase):
 
 
 class Snapshot(Base):
+    """One frozen pull of a term from IB.
+
+    `phase` is the point in the term's workflow the pull was taken at:
+    `provisional` (before teaching starts, the projection reads this one) or
+    `enrollment` (Snapshot 2, after Add/Drop, carrying the term's actual
+    enrollments and the Registrar's override flags; re-optimisation reads it).
+    """
+
     __tablename__ = "snapshots"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     term_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(32), nullable=False, default="provisional")
     pulled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     pulled_by: Mapped[str] = mapped_column(String(128), nullable=False)
     contents: Mapped[dict] = mapped_column(JSON, nullable=False)

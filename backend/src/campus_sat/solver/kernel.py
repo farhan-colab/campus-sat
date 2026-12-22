@@ -4,12 +4,25 @@ Pure kernel: no database, no HTTP, no PeopleSoft. It guarantees:
 
 - **Hard constraints** (room eligibility and capacity, room and faculty
   no-overlap, faculty qualification and unavailability, section exactly one
-  placement, linked components sharing a cohort slot, the term grid) hold on
-  every schedule returned as FEASIBLE. The schedule is re-verified
-  independently before it is returned, so `hard_violations` is always 0.
+  placement, linked components sharing a cohort slot, enrolled-student
+  no-clash, the term grid, the drift rules) hold on every schedule returned as
+  FEASIBLE. The schedule is re-verified independently before it is returned, so
+  `hard_violations` is always 0.
 - **Contact-hour limits** are soft at a high, lexicographically protected
   penalty: zero overload beats every other consideration, so an overload is
   flagged only when no feasible alternative exists.
+- **Registrar-override enrollment exceptions** are decision variables: a pair
+  of sections one student holds that includes a Registrar-override section may
+  clash at a high penalty, and the kernel reports every such pair resolved or
+  unresolved. A clash is never silently accepted as valid, and never makes the
+  term infeasible on its own.
+- **Drift** against the schedule the input replaces (`drift_reference`) is
+  hard where the institute forbids it and soft where it is permitted: a section
+  keeps its teaching days unless the Registrar listed it in
+  `allow_day_changes_for`, its start time moves at most `drift_window_minutes`
+  inside the same day, and room and faculty changes are free. What moved is
+  reported in `metrics.drift` and penalised per moved section, weighted by the
+  students enrolled in it.
 - **Infeasibility** yields a diagnostic, never a broken schedule: a
   minimal-relaxation pass names the conflicting constraint families and the
   courses they touch.
@@ -25,15 +38,18 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ortools.sat.python import cp_model
 
 from campus_sat.solver.models import (
     ComponentLink,
     Diagnostic,
+    DriftKind,
+    DriftSummary,
     Faculty,
     Overload,
+    OverrideException,
     Placement,
     SectionRequirement,
     SolveInput,
@@ -49,6 +65,14 @@ from campus_sat.solver.models import (
 #: configuration, so these are named and in one place rather than buried.
 PREFERENCE_WEIGHT = 1  # per meeting on a day the faculty member did not prefer
 SPREAD_WEIGHT = 1  # per pair of consecutive days one section meets on
+#: Drift weights, per student enrolled in the moved section (the penalty is the
+#: moved section's weight x its students). A changed teaching day outweighs a
+#: same-day start-time move; neither outweighs an unresolved override clash.
+TIME_SHIFT_WEIGHT_PER_STUDENT = 10
+DAY_CHANGE_WEIGHT_PER_STUDENT = 50
+#: Reported soft penalty of one Registrar-override pair left clashing, and of
+#: one overloaded hour. Both are lexicographically protected in the objective.
+OVERRIDE_CLASH_PENALTY = 1_000_000.0
 OVERLOAD_PENALTY_PER_HOUR = 1000.0  # reported soft penalty per overloaded hour
 
 # --- constraint families, named as the diagnostic reports them ---------------
@@ -61,13 +85,17 @@ FACULTY_QUALIFICATION = "faculty_qualification"
 FACULTY_NO_OVERLAP = "faculty_no_overlap"
 FACULTY_UNAVAILABILITY = "faculty_unavailability"
 COMPONENT_LINK = "component_link"
+STUDENT_NO_CLASH = "student_no_clash"
+DRIFT_RULES = "drift_rules"
 TERM_GRID = "term_grid"
 CONTACT_HOURS = "contact_hours"
 
 #: Families the diagnostic may relax, in a fixed order so the diagnostic is
 #: deterministic. `CONTACT_HOURS` is the overload allowance: relaxing it lets
 #: limits be exceeded, which only matters when `SolveInput.allow_overload` is
-#: False. `SECTION_EXACTLY_ONE` is never relaxed: dropping sections is not a
+#: False. `DRIFT_RULES` relaxes the no-day-change rule and the drift window, so
+#: a reference day the term grid no longer allows is named as the conflict.
+#: `SECTION_EXACTLY_ONE` is never relaxed: dropping sections is not a
 #: relaxation, it is not solving the term.
 RELAXABLE_FAMILIES: tuple[str, ...] = (
     TERM_GRID,
@@ -78,6 +106,8 @@ RELAXABLE_FAMILIES: tuple[str, ...] = (
     FACULTY_NO_OVERLAP,
     ROOM_NO_OVERLAP,
     COMPONENT_LINK,
+    STUDENT_NO_CLASH,
+    DRIFT_RULES,
     CONTACT_HOURS,
 )
 
@@ -108,10 +138,21 @@ class _Built:
     entries: list[tuple[_Candidate, cp_model.IntVar]]
     #: faculty id -> excess-minutes variable, for contact hours over the limit
     excess: dict[str, cp_model.IntVar]
+    #: (student id, first section, second section) Registrar-override pairs
+    override_pairs: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def _overlaps(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
     return a_start < b_end and b_start < a_end
+
+
+def _placements_clash(first: Placement | None, second: Placement | None) -> bool:
+    """Whether two placements meet at an overlapping time (a student clash)."""
+    if first is None or second is None:
+        return False
+    if not set(first.days) & set(second.days):
+        return False
+    return _overlaps(first.start_min, first.end_min, second.start_min, second.end_min)
 
 
 def _day_sets(
@@ -134,6 +175,150 @@ def _session_patterns(
         if TERM_GRID in relaxed or slot_end - slot_start >= section.session_minutes:
             patterns.append((slot_start, slot_start + section.session_minutes))
     return patterns
+
+
+def _drift_day_sets(
+    term: TermGrid,
+    section: SectionRequirement,
+    reference: Placement,
+    day_sets: list[tuple[str, ...]],
+    relaxed: Relaxed,
+) -> list[tuple[str, ...]]:
+    """The day patterns left after the no-day-change rule (PRD §4).
+
+    A section holds its reference days: changing the day pattern needs an
+    explicit Registrar exception, which `_build` checks before calling this.
+    """
+    days = term.days if TERM_GRID in relaxed else term.teaching_days
+    wanted = set(reference.days)
+    reference_days = tuple(day for day in days if day in wanted)
+    if len(wanted) != section.meetings_per_week or len(reference_days) != len(wanted):
+        return []
+    if reference_days not in day_sets:
+        return []
+    return [reference_days]
+
+
+def _drift_session_patterns(
+    patterns: list[tuple[int, int]], reference: Placement, window: int
+) -> list[tuple[int, int]]:
+    """The session patterns whose start stays inside the same-day drift window."""
+    return [
+        (start_min, end_min)
+        for start_min, end_min in patterns
+        if abs(start_min - reference.start_min) <= window
+    ]
+
+
+def _drift_kind(reference: Placement, place: Placement) -> DriftKind | None:
+    """How a placement moved from its reference; None when only room/faculty did."""
+    if set(place.days) != set(reference.days):
+        return DriftKind.DAY_CHANGE
+    if (place.start_min, place.end_min) != (reference.start_min, reference.end_min):
+        return DriftKind.TIME_SHIFT
+    return None
+
+
+def _drift_cost(
+    reference: Placement | None, days: tuple[str, ...], start_min: int, end_min: int, students: int
+) -> int:
+    """The soft drift a candidate costs: its kind's weight x the students in it."""
+    if reference is None or students < 1:
+        return 0
+    moved = _drift_kind(
+        reference,
+        Placement(
+            room_id=reference.room_id,
+            faculty_id=reference.faculty_id,
+            days=list(days),
+            start_min=start_min,
+            end_min=end_min,
+        ),
+    )
+    if moved is DriftKind.DAY_CHANGE:
+        return DAY_CHANGE_WEIGHT_PER_STUDENT * students
+    if moved is DriftKind.TIME_SHIFT:
+        return TIME_SHIFT_WEIGHT_PER_STUDENT * students
+    return 0
+
+
+def _students_by_section(inp: SolveInput) -> dict[str, set[str]]:
+    """The students enrolled in each section."""
+    enrolled: dict[str, set[str]] = defaultdict(set)
+    for student in inp.enrolled_students:
+        for section_id in student.section_ids:
+            enrolled[section_id].add(student.student_id)
+    return enrolled
+
+
+def _student_pairs(
+    inp: SolveInput, known: Iterable[str]
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """A student's section pairs, split into hard ones and Registrar-override ones.
+
+    A pair holding a section the Registrar force-enrolled the student into is an
+    override pair: the clash is a decision variable the kernel resolves or
+    reports. Every other pair is a plain hard no-clash requirement.
+    """
+    known_sections = set(known)
+    hard: list[tuple[str, str, str]] = []
+    override: list[tuple[str, str, str]] = []
+    for student in inp.enrolled_students:
+        sections = list(
+            dict.fromkeys(s for s in student.section_ids if s in known_sections)
+        )
+        forced = set(student.override_sections)
+        for index, first in enumerate(sections):
+            for second in sections[index + 1 :]:
+                pair = (student.student_id, first, second)
+                if first in forced or second in forced:
+                    override.append(pair)
+                else:
+                    hard.append(pair)
+    return hard, override
+
+
+def _add_pair_no_overlap(
+    model: cp_model.CpModel,
+    first: list[tuple[_Candidate, cp_model.IntVar]],
+    second: list[tuple[_Candidate, cp_model.IntVar]],
+    slack: cp_model.IntVar | None = None,
+) -> None:
+    """Two sections never meet at the same time (unless `slack` is set to 1).
+
+    Each section chooses exactly one candidate, so "at most one of the two at
+    every time point" is exactly a non-overlap: any two overlapping placements
+    overlap at one of their own time points. `slack` makes the pair a decision
+    variable: at 1 the pair may clash, which is how a Registrar-override pair is
+    resolved or reported unresolved instead of making the whole term infeasible.
+    """
+    points = {
+        (day, candidate.start_min, candidate.end_min)
+        for candidate, _ in (*first, *second)
+        for day in candidate.days
+    }
+    constrained = False
+    for day, start_min, end_min in sorted(points):
+        one = [
+            var
+            for candidate, var in first
+            if day in candidate.days
+            and _overlaps(candidate.start_min, candidate.end_min, start_min, end_min)
+        ]
+        other = [
+            var
+            for candidate, var in second
+            if day in candidate.days
+            and _overlaps(candidate.start_min, candidate.end_min, start_min, end_min)
+        ]
+        if not one or not other:
+            continue
+        constrained = True
+        bound = 1 if slack is None else 1 + slack
+        model.Add(sum(one) + sum(other) <= bound)
+    if slack is not None and not constrained:
+        # The pair can never meet at a common time: no clash is possible.
+        model.Add(slack == 0)
 
 
 def _candidate_cost(faculty: Faculty, days: tuple[str, ...], positions: dict[str, int]) -> int:
@@ -237,6 +422,9 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
     positions = {day: index for index, day in enumerate(inp.term.days)}
     entries: list[tuple[_Candidate, cp_model.IntVar]] = []
     by_section: dict[str, list[tuple[_Candidate, cp_model.IntVar]]] = {}
+    references = inp.drift_reference or {}
+    enrolled = _students_by_section(inp)
+    drift_rules = DRIFT_RULES in relaxed
 
     for section in inp.sections:
         effective = inp.effective(section)
@@ -252,8 +440,16 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
             for faculty in inp.faculty
             if FACULTY_QUALIFICATION in relaxed or faculty.faculty_id in qualified
         ]
+        reference = references.get(section.section_id)
         day_sets = _day_sets(inp.term, section, relaxed)
         sessions = _session_patterns(inp.term, section, relaxed)
+        if reference is not None and not drift_rules:
+            if section.section_id not in inp.allow_day_changes_for:
+                day_sets = _drift_day_sets(inp.term, section, reference, day_sets, relaxed)
+            sessions = _drift_session_patterns(
+                sessions, reference, inp.drift_window_minutes
+            )
+        students = len(enrolled.get(section.section_id, ()))
 
         candidates: list[tuple[_Candidate, cp_model.IntVar]] = []
         for room in rooms:
@@ -271,7 +467,8 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
                             days=days,
                             start_min=start_min,
                             end_min=end_min,
-                            cost=_candidate_cost(faculty, days, positions),
+                            cost=_candidate_cost(faculty, days, positions)
+                            + _drift_cost(reference, days, start_min, end_min, students),
                         )
                         candidates.append(
                             (
@@ -299,13 +496,28 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
         for index, link in enumerate(inp.links):
             _add_component_link(model, index, link, by_section)
 
-    # Soft: faculty preferences and spread, plus contact hours over the limit.
+    # Hard: a student's enrolled sections never clash - except a pair holding a
+    # Registrar-override section, which is a decision variable the kernel
+    # resolves or reports unresolved.
+    hard_pairs, override_pairs = _student_pairs(inp, by_section)
+    if STUDENT_NO_CLASH not in relaxed:
+        for _, first, second in hard_pairs:
+            _add_pair_no_overlap(model, by_section[first], by_section[second])
+    clash_vars: list[cp_model.IntVar] = []
+    for student_id, first, second in override_pairs:
+        clash = model.NewBoolVar(f"override[{student_id},{first},{second}]")
+        _add_pair_no_overlap(model, by_section[first], by_section[second], clash)
+        clash_vars.append(clash)
+
+    # Soft: faculty preferences and spread, plus contact hours over the limit
+    # and drift against the reference schedule.
     section_minutes = {
         section.section_id: section.meetings_per_week * section.session_minutes
         for section in inp.sections
     }
     soft_cost = sum(var * candidate.cost for candidate, var in entries)
     total_excess: list[cp_model.IntVar] = []
+    excess_bounds: list[int] = []
     excess: dict[str, cp_model.IntVar] = {}
     allow_overload = inp.allow_overload or CONTACT_HOURS in relaxed
     for faculty in inp.faculty:
@@ -325,19 +537,31 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
             )
             model.Add(excess[faculty.faculty_id] >= load - limit_minutes)
             total_excess.append(excess[faculty.faculty_id])
+            excess_bounds.append(upper)
         else:
             model.Add(load <= limit_minutes)
 
     objective = soft_cost
+    # Lexicographic: one minute less overload beats every soft saving, and
+    # resolving one more Registrar-override pair beats any overload and any
+    # soft saving.
+    max_soft_cost = sum(
+        max((candidate.cost for candidate, _ in candidates), default=0)
+        for candidates in by_section.values()
+    )
     if total_excess:
-        # Lexicographic: one minute less overload beats every soft saving.
-        max_soft_cost = sum(
-            max((candidate.cost for candidate, _ in candidates), default=0)
-            for candidates in by_section.values()
-        )
         objective = (max_soft_cost + 1) * sum(total_excess) + soft_cost
+    if clash_vars:
+        objective = (
+            (max_soft_cost + 1) * (sum(excess_bounds) + 1) * sum(clash_vars) + objective
+        )
     model.Minimize(objective)
-    return _Built(model=model, entries=entries, excess=excess)
+    return _Built(
+        model=model,
+        entries=entries,
+        excess=excess,
+        override_pairs=override_pairs,
+    )
 
 
 def _make_solver(*, measurement: bool) -> cp_model.CpSolver:
@@ -431,6 +655,26 @@ def _verify(inp: SolveInput, assignment: dict[str, Placement]) -> int:
         ]
         if len(points) > 1 and not set.intersection(*points):
             violations += 1
+
+    # Hard: a student's enrolled sections never clash unless the pair holds a
+    # Registrar-override section (that clash is reported, not forbidden).
+    hard_pairs, _ = _student_pairs(inp, assignment)
+    for _, first_id, second_id in hard_pairs:
+        if _placements_clash(assignment.get(first_id), assignment.get(second_id)):
+            violations += 1
+
+    # Hard: no day change without an exception, and no start outside the window.
+    for section_id, reference in (inp.drift_reference or {}).items():
+        place = assignment.get(section_id)
+        if place is None:
+            continue
+        if (
+            section_id not in inp.allow_day_changes_for
+            and set(place.days) != set(reference.days)
+        ):
+            violations += 1
+        if abs(place.start_min - reference.start_min) > inp.drift_window_minutes:
+            violations += 1
     return violations
 
 
@@ -463,11 +707,63 @@ def _overloads(inp: SolveInput, built: _Built, solver: cp_model.CpSolver) -> lis
     return overloads
 
 
+def _drift(inp: SolveInput, assignment: dict[str, Placement]) -> DriftSummary | None:
+    """What the schedule moved against the one it replaces, and who it touches.
+
+    No reference schedule means no drift to report. A section whose only change
+    is its room or its faculty did not move: those change freely (PRD §4).
+    """
+    if inp.drift_reference is None:
+        return None
+    enrolled = _students_by_section(inp)
+    moved: dict[str, DriftKind] = {}
+    affected: set[str] = set()
+    for section_id in sorted(inp.drift_reference):
+        place = assignment.get(section_id)
+        if place is None:
+            continue
+        kind = _drift_kind(inp.drift_reference[section_id], place)
+        if kind is None:
+            continue
+        moved[section_id] = kind
+        affected |= enrolled.get(section_id, set())
+    return DriftSummary(sections_moved=moved, students_affected=len(affected))
+
+
+def _exceptions(
+    pairs: Iterable[tuple[str, str, str]], assignment: dict[str, Placement]
+) -> list[OverrideException]:
+    """Every Registrar-override pair, resolved when the emitted schedule is clear.
+
+    A pair is resolved only when both sections are placed and their placements do
+    not overlap; with no schedule at all (or a section left out) it is unresolved.
+    """
+    exceptions = []
+    for student_id, first_id, second_id in sorted(pairs):
+        first = assignment.get(first_id)
+        second = assignment.get(second_id)
+        resolved = (
+            first is not None
+            and second is not None
+            and not _placements_clash(first, second)
+        )
+        exceptions.append(
+            OverrideException(
+                student_id=student_id, sections=[first_id, second_id], resolved=resolved
+            )
+        )
+    return exceptions
+
+
 def _soft_penalty(
-    built: _Built, solver: cp_model.CpSolver, overloads: list[Overload]
+    built: _Built,
+    solver: cp_model.CpSolver,
+    overloads: list[Overload],
+    unresolved_overrides: int,
 ) -> float:
     penalty = sum(solver.Value(var) * candidate.cost for candidate, var in built.entries)
     penalty += OVERLOAD_PENALTY_PER_HOUR * sum(overload.excess_hours for overload in overloads)
+    penalty += OVERRIDE_CLASH_PENALTY * unresolved_overrides
     return float(penalty)
 
 
@@ -569,6 +865,23 @@ def _family_participants(inp: SolveInput, family: str) -> set[str]:
     if family == COMPONENT_LINK:
         linked = {section_id for link in inp.links for section_id in link.section_ids}
         return {section.section_id for section in sections if section.section_id in linked}
+    if family == STUDENT_NO_CLASH:
+        known = {section.section_id for section in sections}
+        return {
+            section_id
+            for student in inp.enrolled_students
+            for section_id in student.section_ids
+            if section_id in known
+            and len({s for s in student.section_ids if s in known}) > 1
+        }
+    if family == DRIFT_RULES:
+        references = inp.drift_reference or {}
+        return {
+            section.section_id
+            for section in sections
+            if section.section_id in references
+            and section.section_id not in inp.allow_day_changes_for
+        }
     if family == CONTACT_HOURS:
         return {
             section.section_id
@@ -645,6 +958,7 @@ def _diagnose(inp: SolveInput) -> tuple[Diagnostic, list[SectionRequirement]]:
 
 def _infeasible(inp: SolveInput, started: float) -> SolveOutput:
     diagnostic, affected = _diagnose(inp)
+    _, override_pairs = _student_pairs(inp, [section.section_id for section in inp.sections])
     metrics = SolveMetrics(
         hard_violations=0,
         soft_penalty=0.0,
@@ -662,7 +976,12 @@ def _infeasible(inp: SolveInput, started: float) -> SolveOutput:
         proven_optimal=None,
     )
     return SolveOutput(
-        status="INFEASIBLE", assignment=None, metrics=metrics, diagnostic=diagnostic
+        status="INFEASIBLE",
+        assignment=None,
+        metrics=metrics,
+        diagnostic=diagnostic,
+        # No schedule exists, so no override pair can be called resolved.
+        exceptions=_exceptions(override_pairs, {}),
     )
 
 
@@ -706,18 +1025,21 @@ def solve(inp: SolveInput, *, measurement: bool = False) -> SolveOutput:
                 f"kernel emitted a schedule with {violations} hard violations"
             )
         overloads = _overloads(inp, built, solver)
+        exceptions = _exceptions(built.override_pairs, assignment)
+        unresolved = sum(1 for exception in exceptions if not exception.resolved)
         return SolveOutput(
             status="FEASIBLE",
             assignment=assignment,
             metrics=SolveMetrics(
                 hard_violations=0,
-                soft_penalty=_soft_penalty(built, solver, overloads),
+                soft_penalty=_soft_penalty(built, solver, overloads, unresolved),
                 overloads=overloads,
-                drift=None,
+                drift=_drift(inp, assignment),
                 unmet=[],
                 runtime_seconds=time.perf_counter() - started,
                 proven_optimal=status == cp_model.OPTIMAL,
             ),
+            exceptions=exceptions,
         )
     if status == cp_model.INFEASIBLE:
         return _infeasible(inp, started)

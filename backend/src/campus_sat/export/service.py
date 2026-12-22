@@ -97,12 +97,18 @@ def create_proposal(
     proposed: ScheduleAssignment,
     impact: ImpactReport | None,
     requested_by: Actor,
+    *,
+    status: ProposalStatus = ProposalStatus.PROPOSED,
 ) -> ScheduleProposal:
     """Store a proposed schedule change, diffed against `base` when there is one.
 
     `impact` is the proposal's impact report; a proposal stored without one is
     kept (so the gap is visible) but can never be approved. When the assignment
     pins no snapshot, the base version's pinned snapshot is inherited.
+
+    `status` is `PROPOSED` (awaiting the Registrar's approval) unless the change
+    carries unresolved exceptions: `NEEDS_REGISTRAR_DECISION` keeps such a
+    proposal visible for a decision, and `approve` refuses it.
     """
     if base is not None and base.term_id != proposed.term_id:
         raise ValueError(
@@ -116,7 +122,7 @@ def create_proposal(
     proposal = ScheduleProposal(
         id=uuid.uuid4(),
         term_id=proposed.term_id,
-        status=ProposalStatus.PROPOSED.value,
+        status=status.value,
         base_version_id=base.id if base is not None else None,
         snapshot_id=snapshot_id,
         proposed=proposed.payload(),
