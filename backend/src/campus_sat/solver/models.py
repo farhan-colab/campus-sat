@@ -283,8 +283,9 @@ class Unmet(_Model):
 class DriftKind(StrEnum):
     """How a placement differs from the schedule it replaces.
 
-    Declared here because the metrics contract names it; Task 7 fills in the
-    drift it summarises.
+    `TIME_SHIFT` and `DAY_CHANGE` are the moves `DriftSummary` reports and the
+    drift penalty prices; `ROOM_CHANGE` and `FACULTY_CHANGE` name changes that
+    are free (PRD §4), so they are permitted and are not movement.
     """
 
     ROOM_CHANGE = "ROOM_CHANGE"

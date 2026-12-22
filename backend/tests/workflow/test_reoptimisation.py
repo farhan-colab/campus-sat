@@ -423,6 +423,7 @@ def test_reoptimisation_creates_an_unapproved_proposal(client, registrar, enroll
 
     assert proposal.status == "PROPOSED"
     assert proposal.approved_by is None
+    assert proposal.base_version_id == enrolled_snapshot.provisional_version_id  # diffed against it
     assert proposal.snapshot_id == enrolled_snapshot.snapshot_id
     assert proposal.sections  # the re-optimised schedule it proposes
     assert proposal.section_count == len(SOLVED_SECTIONS)
