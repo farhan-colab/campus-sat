@@ -701,6 +701,23 @@ git commit -m "feat: acceptance replay pipeline with criteria report and budget 
 
 ---
 
+## Deferred findings triage (carry-out gate)
+
+Per-task reviews defer Minor findings so the task loop stays scoped. Every deferred item is recorded, as it is raised, in `docs/superpowers/plans/phase1-deferred-findings.md` (tracked in git).
+
+Before the final whole-branch review, triage every `open` row in that file. For each item, record exactly one outcome in its Status cell:
+
+- **`fixed`** — implement the change now, in a final fix wave (one focused commit per cluster of related minors), with a test where behaviour changes; note the commit in the finding text or a follow-up column.
+- **`ticket`** — promote to a GitHub issue when the work is larger than a fix wave or belongs to a later phase; put the issue number in the row.
+- **`accepted`** — deliberately not fixing it; the rationale goes in the row (e.g. plan-mandated brief wording, Phase 1 simplification already documented, unreachable through any producer).
+
+Rules:
+
+- No item may remain `open` when triage completes — that is the carry-out gate.
+- Items that change externally visible behaviour or an interface land before the final review, not merely `ticket`ed.
+- The whole-branch review receives this file (all rows, statuses, rationales) as part of its input.
+- Any `ticket`ed or `accepted` item that the final review considers load-bearing is reopened and fixed in the same wave.
+
 ## Execution notes
 
 - Each task ends green and committed; the ticket's blocking edges are respected (Tasks 1→2→3→4→5→6→7→8→9, with Task 10 parallel to Tasks 6–9 after Task 5, and Task 11 last).
