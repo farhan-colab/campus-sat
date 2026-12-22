@@ -552,11 +552,23 @@ git commit -m "feat: weight-profile options with solver-derived impact and gover
 **Files:**
 - Modify: `backend/src/campus_sat/schedule/versions.py`, `backend/src/campus_sat/export/service.py`, `backend/src/campus_sat/api/approvals.py`
 - Test: `backend/tests/workflow/test_final_export_rollback.py`
+- Frontend: `frontend/tailwind.config.ts`, `frontend/src/index.css`, `frontend/src/lib/utils.ts`, `frontend/src/components/ui/**` (shadcn/ui), `frontend/src/App.tsx` (navigation shell), `frontend/src/api/client.ts` (typed client), `frontend/src/screens/ProjectionReview.tsx`, `frontend/src/screens/SolveJobs.tsx`, `frontend/src/screens/ScheduleOptions.tsx`, `frontend/src/screens/ExceptionEditor.tsx`, `frontend/src/screens/ApprovalExport.tsx`, `frontend/src/screens/AuditLedger.tsx`
 
 **Interfaces:**
 - Consumes: Task 6 approval/export, Task 8 options.
 - Produces: `approve_option(session, option_id, actor) -> ScheduleVersion`; `rollback(session, version_id, actor) -> ScheduleProposal` (new proposal superseding with the predecessor assignment); `history_for_section(session, key) -> list[AuditEvent]`.
 - API: `POST /api/options/{id}/approve`; `POST /api/schedule-versions/{id}/rollback`; `GET /api/sections/{key}/history`.
+
+**Frontend scope (interleaved with the backend work above):**
+- Foundation: install and configure **shadcn/ui + Tailwind CSS** (the adopted frontend component stack); keep the existing actor-id input as the pilot auth stand-in; navigation shell listing the Phase 1 screens.
+- Screens wired to the already-built APIs (typed client, no business logic in the UI):
+  - **Projection review** — trigger projection per term, per-course tiers/caps/unmet demand, `gates_skipped` disclosure, override ±sections with reason.
+  - **Solve management** — submit solve job, poll states, view best-so-far/metrics/diagnostic, cancel.
+  - **Re-optimisation + options & impact** — trigger enrolment snapshot + re-optimise; compare 2–3 profile options side by side with their solver-derived impact reports (infeasible options shown in place with diagnostic).
+  - **Registrar exception editor** — choose a proposal, edit section placement (day/time/room/faculty), show impact preview, submit as proposal.
+  - **Approval, export & rollback** — approve option, export with reconciliation outcomes, rollback via superseding proposal.
+  - **Audit ledger** — read-only history, section history view.
+- No automated UI unit tests (seam rule): verify with `tsc --noEmit`, `vite build`, and a manual smoke check against the running API.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -585,12 +597,15 @@ def test_section_history_reconstructs_full_chain(client, registrar, approved_exp
 
 Approval of an option pins its immutable impact report; export reuses Task 6 exclusively. Rollback creates a new proposal whose `proposed` equals the predecessor's assignment (status `PENDING`), requiring the same approve+export cycle. History endpoint joins the audit ledger by section key.
 
-- [ ] **Step 4: Run tests, then commit**
+- [ ] **Step 4: Implement the Task 9 frontend screens (shadcn/ui + Tailwind foundation + screens listed above)**
+
+- [ ] **Step 5: Run tests, then commit**
 
 ```bash
 pytest tests/workflow/test_final_export_rollback.py -v    # PASS
-git add backend/src/campus_sat backend/tests/workflow/test_final_export_rollback.py
-git commit -m "feat: final approval, rollback via superseding proposal, section history"
+cd frontend; npm run build                                 # tsc --noEmit + vite build
+git add backend/src/campus_sat backend/tests/workflow/test_final_export_rollback.py frontend
+git commit -m "feat: final approval, rollback via superseding proposal, section history; Phase 1 workflow screens"
 ```
 
 ---
@@ -601,10 +616,16 @@ git commit -m "feat: final approval, rollback via superseding proposal, section 
 - Create: `backend/src/campus_sat/config/constraint_config.py`, `backend/src/campus_sat/api/config.py`
 - Modify: `backend/src/campus_sat/solver/kernel.py` (consume config instead of defaults)
 - Test: `backend/tests/workflow/test_constraint_config.py`
+- Frontend: `frontend/src/screens/Setup.tsx` (one-time setup: partitions, study-plan maps, faculty; CSV import with row-level validation errors), `frontend/src/screens/InstituteConfig.tsx` (constraint config: hard/soft, weight, enabled, parameters, effective dates, publish + version history; weight-profiles editor)
 
 **Interfaces:**
 - Produces: `ConstraintConfig(version_id, constraints: list[ConstraintDef])` with `ConstraintDef(key: str, statement: str, kind: Literal["hard","soft"], weight: float, enabled: bool, parameters: dict, effective_from: date)`; `publish_constraint_config(session, defs, actor) -> ConstraintConfig`; `default_constraints() -> list[ConstraintDef]` (the frozen taxonomy: hard = room capacity/eligibility/type, faculty qualification/no-double-booking/unavailability, student no-clash, lecture-lab linkage, term dates, section ceiling; soft = faculty preferences, time spread, room utilisation/home-building affinity, drift penalty, contact-hour limit); `solve(inp, config: ConstraintConfig | None = None)`.
 - API: `GET/PUT /api/config/constraints`; `POST /api/config/constraints/publish`; `GET/PUT /api/config/weight-profiles`.
+
+**Frontend scope (interleaved with the backend work above):**
+- **One-time setup screen** — building↔campus/programme partitions, room↔course-type eligibility, study-plan level maps, faculty qualifications/availability/contact-hour limits, CGPA unit-cap bands; validation errors surfaced before save; CSV bulk import showing per-row rejected reasons.
+- **Institute configuration screen** — constraint list with hard/soft, weight, enabled, parameters and effective date; edit → publish new immutable version → version history; weight-profile editor (profiles used by the Task 8 options comparison).
+- Verify with `tsc --noEmit`, `vite build`, manual smoke check (no automated UI unit tests per the seam rule).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -639,12 +660,15 @@ def test_drift_window_parameter_is_honoured(client, registrar, snapshot):
 
 Kernel reads `ConstraintConfig` to enable/disable and weight each constraint; no constraint is hardcoded. Publish creates an immutable, effective-dated version (audited). Weight profiles move from Task 8 constants into config.
 
-- [ ] **Step 4: Run tests, then commit**
+- [ ] **Step 4: Implement the Task 10 frontend screens (one-time setup + institute configuration listed above)**
+
+- [ ] **Step 5: Run tests, then commit**
 
 ```bash
 pytest tests/workflow/test_constraint_config.py tests/solver -v    # PASS
-git add backend/src/campus_sat/config backend/src/campus_sat/solver/kernel.py backend/src/campus_sat/api/config.py backend/tests
-git commit -m "feat: full per-institute constraint and weight-profile configuration"
+cd frontend; npm run build                                        # tsc --noEmit + vite build
+git add backend/src/campus_sat/config backend/src/campus_sat/solver/kernel.py backend/src/campus_sat/api/config.py backend/tests frontend
+git commit -m "feat: full per-institute constraint and weight-profile configuration; setup and configuration screens"
 ```
 
 ---
