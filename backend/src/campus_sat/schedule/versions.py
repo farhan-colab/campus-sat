@@ -11,13 +11,12 @@ A section is identified by `(Term, Course, Section)`; `section_ref` is the
 canonical string form used for JSON keys (stored payloads, reconciliation
 reports), and `parse_section_ref` is its inverse.
 
-`ImpactReport` here is the minimal report carried by a Phase 1 proposal,
-derived from the solve's metrics and diagnostic; Task 8 computes the full
-impact preview (clashes, affected students/faculty/rooms, utilisation, drift,
-unmet demand). It also carries what re-optimisation has to say: the drift
-against the schedule it replaces and the Registrar-override enrolment
-exceptions, resolved or unresolved. A proposal without an impact report cannot
-be approved.
+`ImpactReport` (defined in `schedule/impact.py` and re-exported here) is the
+report every proposal carries: the kernel's metrics (soft penalty, overloads,
+unmet demand, diagnostic, the Registrar-override enrolment exceptions resolved
+or unresolved) plus the diff-derived impact of the change (clashes created or
+resolved, students/faculty/rooms affected, utilisation, drift against the
+schedule it replaces). A proposal without an impact report cannot be approved.
 """
 
 from __future__ import annotations
@@ -32,14 +31,8 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from campus_sat.db.models import Base, utcnow
 from campus_sat.ib.contracts import SectionKey, SectionWriteDTO
-from campus_sat.solver.models import (
-    Diagnostic,
-    DriftSummary,
-    Overload,
-    OverrideException,
-    SolveMetrics,
-    Unmet,
-)
+from campus_sat.schedule.impact import ImpactReport
+from campus_sat.solver.models import DriftSummary, OverrideException
 from campus_sat.timeutil import iso_utc
 
 # --- section identity -----------------------------------------------------------
@@ -125,71 +118,6 @@ def diff_assignments(
         if key in base_sections and base_sections[key] != write
     ]
     return {"added": added, "removed": removed, "changed": changed}
-
-
-# --- impact report (minimal until Task 8) --------------------------------------
-
-
-class ImpactReport(BaseModel):
-    """The minimal impact preview a proposal carries before approval.
-
-    Derived from the solve's metrics and diagnostic: the section count and the
-    quality figures the Registrar reviewed, plus - for a post-Add/Drop
-    re-optimisation - the drift against the schedule it replaces and every
-    Registrar-override enrolment exception, resolved or unresolved. Task 8
-    replaces this with the full impact computation; approval requires *a* report
-    either way.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    section_count: int = 0
-    hard_violations: int = 0
-    soft_penalty: float = 0.0
-    overloads: list[Overload] = Field(default_factory=list)
-    unmet: list[Unmet] = Field(default_factory=list)
-    diagnostic: Diagnostic | None = None
-    drift: DriftSummary | None = None
-    resolved_exceptions: list[OverrideException] = Field(default_factory=list)
-    unresolved_exceptions: list[OverrideException] = Field(default_factory=list)
-
-    @classmethod
-    def from_solve(
-        cls,
-        metrics: SolveMetrics | dict | None,
-        diagnostic: Diagnostic | dict | None = None,
-        *,
-        section_count: int = 0,
-        resolved_exceptions: list[OverrideException] | None = None,
-        unresolved_exceptions: list[OverrideException] | None = None,
-    ) -> ImpactReport:
-        """The minimal report for a solve outcome (metrics JSON or model)."""
-        parsed_metrics = _coerce(SolveMetrics, metrics)
-        parsed_diagnostic = _coerce(Diagnostic, diagnostic)
-        exceptions = {
-            "resolved_exceptions": list(resolved_exceptions or []),
-            "unresolved_exceptions": list(unresolved_exceptions or []),
-        }
-        if parsed_metrics is None:
-            return cls(
-                section_count=section_count, diagnostic=parsed_diagnostic, **exceptions
-            )
-        return cls(
-            section_count=section_count,
-            hard_violations=parsed_metrics.hard_violations,
-            soft_penalty=parsed_metrics.soft_penalty,
-            overloads=list(parsed_metrics.overloads),
-            unmet=list(parsed_metrics.unmet),
-            diagnostic=parsed_diagnostic,
-            drift=parsed_metrics.drift,
-            **exceptions,
-        )
-
-
-def _coerce(model, value):
-    if value is None or isinstance(value, model):
-        return value
-    return model.model_validate(value)
 
 
 # --- proposal / version rows ----------------------------------------------------

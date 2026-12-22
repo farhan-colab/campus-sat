@@ -178,6 +178,27 @@ class RoomHandle:
         return self.room.allows(self.instance.effective(requirement))
 
 
+class ObjectiveWeights(_Model):
+    """The soft-objective weights the kernel reads (weight profiles).
+
+    Institute variance is configuration (PRD P3): a weight profile is a named
+    set of these numbers, so two profiles score the same term differently and
+    may therefore choose different schedules. The values are integers because
+    the CP-SAT objective is integer; every field defaults to the Phase 1
+    defaults, so an input without weights solves exactly as before. (Task 10
+    moves these into the versioned constraint/weight-profile configuration.)
+    """
+
+    #: per meeting on a day the faculty member did not prefer
+    preference: int = 1
+    #: per pair of consecutive days one section meets on
+    spread: int = 1
+    #: drift penalty per student in a section whose start time moved
+    time_shift_per_student: int = 10
+    #: drift penalty per student in a section whose teaching day changed
+    day_change_per_student: int = 50
+
+
 class SolveInput(_Model):
     """Everything the kernel needs to timetable one term."""
 
@@ -206,6 +227,9 @@ class SolveInput(_Model):
     allow_day_changes_for: list[SectionId] = Field(default_factory=list)
     #: How far a start time may move inside the same day without an exception.
     drift_window_minutes: int = 60
+    #: The soft-objective weights this solve is scored with (a weight profile's
+    #: numbers). `None` = the kernel's Phase 1 defaults.
+    weights: ObjectiveWeights | None = None
 
     def section(self, section_id: SectionId) -> SectionRequirement:
         for section in self.sections:

@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 from campus_sat.api.approvals import router as approvals_router
 from campus_sat.api.exports import router as exports_router
+from campus_sat.api.options import router as options_router
 from campus_sat.api.projection import router as projection_router
 from campus_sat.api.reoptimisation import router as reoptimisation_router
 from campus_sat.api.setup import router as setup_router
@@ -26,6 +27,7 @@ from campus_sat.export import reconciliation as export_reconciliation  # noqa: F
 from campus_sat.ib.adapter import IBAdapter
 from campus_sat.ib.fake_ib import FakeIB
 from campus_sat.rbac.capabilities import ActorDirectory
+from campus_sat.schedule import exception_editor as schedule_exception_editor  # noqa: F401
 from campus_sat.schedule import versions as schedule_versions  # noqa: F401
 from campus_sat.solver import job_models  # noqa: F401  (registers solve_jobs with Base)
 
@@ -54,6 +56,7 @@ def create_app(
     app.include_router(approvals_router)
     app.include_router(exports_router)
     app.include_router(reoptimisation_router)
+    app.include_router(options_router)
     return app
 
 

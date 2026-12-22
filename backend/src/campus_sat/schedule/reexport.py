@@ -40,12 +40,17 @@ holding an export outcome's key need not translate it.
 Pins: the proposal inherits the approved version as its base and pins Snapshot 2
 as the snapshot it was computed against, so approval freezes a version export
 can re-validate PeopleSoft against.
+
+Task 8 builds on these inputs: `build_reoptimisation_inputs` returns the pinned
+`ReoptimisationInputs` one pass reads (the options comparison runs the same
+input once per weight profile), and `build_local_inputs` returns the same shapes
+for a schedule the Registrar hand-edits, reading frozen data only.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
@@ -56,7 +61,7 @@ from campus_sat.audit.ledger import append_audit
 from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot
 from campus_sat.export.service import create_proposal
 from campus_sat.ib.adapter import IBAdapter
-from campus_sat.ib.contracts import EnrollmentDTO, SectionKey, SectionWriteDTO
+from campus_sat.ib.contracts import EnrollmentDTO, RoomDTO, SectionKey, SectionWriteDTO
 from campus_sat.rbac.capabilities import Actor
 from campus_sat.schedule.versions import (
     ImpactReport,
@@ -67,8 +72,10 @@ from campus_sat.schedule.versions import (
 )
 from campus_sat.setup.service import get_setup_version
 from campus_sat.snapshots.service import (
+    SnapshotNotFound,
     SnapshotPhase,
     create_snapshot,
+    get_snapshot,
     latest_snapshot_for_term,
 )
 from campus_sat.solver.job_runner import (
@@ -186,8 +193,14 @@ def parse_meeting_times(meeting_times: list[str]) -> tuple[list[str], int, int] 
 
 
 @dataclass(frozen=True)
-class _Reference:
-    """The approved provisional schedule as the kernel's sections and placements."""
+class ReferenceSchedule:
+    """A schedule as the kernel sees it: its sections and their placements.
+
+    `sections` are the kernel requirements (ids `"{course}-{section}"`),
+    `placements` the placement each section holds (the drift reference),
+    `keys` the `(Term, Course, Section)` identity of each kernel section id and
+    `capacities` its approved seat count.
+    """
 
     sections: list[SectionRequirement]
     placements: dict[str, Placement]
@@ -195,18 +208,18 @@ class _Reference:
     capacities: dict[str, int]
 
 
-def _reference(version: ScheduleVersion) -> _Reference:
-    """The sections and drift reference placements of an approved version."""
-    sections: list[SectionRequirement] = []
+def reference_schedule(sections: Mapping[SectionKey, SectionWriteDTO]) -> ReferenceSchedule:
+    """The kernel sections and placements of a schedule's written sections."""
+    requirements: list[SectionRequirement] = []
     placements: dict[str, Placement] = {}
     keys: dict[str, SectionKey] = {}
     capacities: dict[str, int] = {}
-    for key, write in version.sections.items():
+    for key, write in sections.items():
         section_id = section_id_for(key)
         keys[section_id] = key
         capacities[section_id] = write.capacity
         times = parse_meeting_times(list(write.meeting_times))
-        sections.append(
+        requirements.append(
             SectionRequirement(
                 section_id=section_id,
                 course_id=key.course_id,
@@ -225,14 +238,16 @@ def _reference(version: ScheduleVersion) -> _Reference:
                 start_min=times[1],
                 end_min=times[2],
             )
-    return _Reference(sections=sections, placements=placements, keys=keys, capacities=capacities)
+    return ReferenceSchedule(
+        sections=requirements, placements=placements, keys=keys, capacities=capacities
+    )
 
 
 # --- enrolments -> kernel inputs ---------------------------------------------------
 
 
 def _enrolment_inputs(
-    snapshot: Snapshot, reference: _Reference
+    snapshot: Snapshot, reference: ReferenceSchedule
 ) -> tuple[list[OverrideEnrollment], list[StudentEnrollment]]:
     """The seat-count overrides and the students' enrolled sections of Snapshot 2.
 
@@ -294,18 +309,19 @@ def latest_approved_version(session: Session, term_id: str) -> ScheduleVersion |
 
 
 def _pinned_rules(
-    session: Session, term_id: str, base: ScheduleVersion
+    session: Session, term_id: str, base: ScheduleVersion | None
 ) -> tuple[SetupVersion, ProjectionVersion]:
     """The setup version and projection the provisional schedule was computed under.
 
-    The projection pinned to the base version's snapshot is preferred; when the
-    base pins no snapshot (or its snapshot has no projection) the term's latest
-    projection stands in. Its setup version carries the faculty rules the kernel
-    reads; the rooms come from the enrolment-phase snapshot the solve reads.
+    The projection pinned to the base version's snapshot is preferred; when
+    there is no base version, or it pins no snapshot (or its snapshot has no
+    projection), the term's latest projection stands in. Its setup version
+    carries the faculty rules the kernel reads; the rooms come from the
+    enrolment-phase snapshot the solve reads.
     """
     query = select(ProjectionVersion).where(ProjectionVersion.term_id == term_id)
     projection = None
-    if base.snapshot_id is not None:
+    if base is not None and base.snapshot_id is not None:
         projection = session.scalar(
             query.where(ProjectionVersion.snapshot_id == base.snapshot_id)
             .order_by(ProjectionVersion.version.desc())
@@ -320,6 +336,157 @@ def _pinned_rules(
             f"term {term_id!r} has no projection version to read rooms and faculty rules from"
         )
     return get_setup_version(session, projection.setup_version_id), projection
+
+
+def room_buildings(snapshot: Snapshot) -> dict[str, str]:
+    """Room id -> building, from the snapshot's rooms dataset (never live IB)."""
+    rows = (snapshot.raw_payloads or {}).get("rooms") or []
+    return {
+        dto.room_id: dto.building for dto in (RoomDTO.model_validate(row) for row in rows)
+    }
+
+
+# --- the pinned inputs of one re-optimisation pass --------------------------------
+
+
+@dataclass(frozen=True)
+class ReoptimisationInputs:
+    """Everything one re-optimisation pass over a term reads, pinned.
+
+    `solve_input` is the kernel input the term is solved from: the pinned
+    projection's sections replaced by `reference.sections`, the rooms and the
+    faculty rules of the pinned snapshot and setup, the actual enrolments as seat
+    overrides and enrolled students, the drift reference and the Registrar's
+    day-change exemptions. A weight profile runs this same input with its own
+    weights, so an options comparison differs only by the profile.
+    """
+
+    term_id: str
+    #: The term's latest approved schedule version (None: a hand edit of a term
+    #: whose schedule was never approved, resolved from the edited proposal).
+    base: ScheduleVersion | None
+    snapshot: Snapshot
+    setup: SetupVersion
+    projection: ProjectionVersion
+    reference: ReferenceSchedule
+    solve_input: SolveInput
+    students: list[StudentEnrollment]
+    overrides: list[OverrideEnrollment]
+    #: Room id -> building, for the impact report's utilisation by building.
+    room_buildings: dict[str, str]
+
+
+def _inputs_for(
+    session: Session,
+    term_id: str,
+    *,
+    base: ScheduleVersion | None,
+    snapshot: Snapshot,
+    sections: Mapping[SectionKey, SectionWriteDTO],
+    allow_day_changes_for: Iterable[str] = (),
+) -> ReoptimisationInputs:
+    """The kernel input for `sections`, solved against `snapshot` and the pinned rules."""
+    setup, projection = _pinned_rules(session, term_id, base)
+    reference = reference_schedule(sections)
+    template = build_solve_input(snapshot, projection, setup)
+    overrides, students = _enrolment_inputs(snapshot, reference)
+    exempt = _exempt_section_ids(allow_day_changes_for, reference.keys)
+    solve_input = SolveInput(
+        term=template.term,
+        sections=reference.sections,
+        rooms=template.rooms,
+        faculty=template.faculty,
+        # The pinned->kernel mapping yields no component links in Phase 1, so
+        # none are passed: the template's links name its own section ids.
+        overrides=overrides,
+        enrolled_students=students,
+        drift_reference=reference.placements,
+        allow_day_changes_for=exempt,
+        # The kernel default window (+/-60 minutes inside the same day, PRD §4)
+        # stands until the constraint configuration is configurable.
+    )
+    return ReoptimisationInputs(
+        term_id=term_id,
+        base=base,
+        snapshot=snapshot,
+        setup=setup,
+        projection=projection,
+        reference=reference,
+        solve_input=solve_input,
+        students=students,
+        overrides=overrides,
+        room_buildings=room_buildings(snapshot),
+    )
+
+
+def build_reoptimisation_inputs(
+    session: Session,
+    ib: IBAdapter,
+    term_id: str,
+    actor: Actor,
+    *,
+    allow_day_changes_for: Iterable[str] = (),
+) -> ReoptimisationInputs:
+    """The pinned inputs of one re-optimisation of `term_id`.
+
+    The drift reference is the term's latest approved schedule version, and
+    Snapshot 2 is its latest `enrollment`-phase snapshot, pulled now (audited as
+    any snapshot is) when the term has none yet. Raises
+    `ReoptimisationRequiresApprovedSchedule` or `ReoptimisationRequiresProjection`
+    before any solve.
+    """
+    base = latest_approved_version(session, term_id)
+    if base is None:
+        raise ReoptimisationRequiresApprovedSchedule(
+            f"term {term_id!r} has no approved schedule version to re-optimise from"
+        )
+    snapshot = latest_snapshot_for_term(session, term_id, phase=SnapshotPhase.ENROLLMENT)
+    if snapshot is None:
+        # Snapshot 2 has not been pulled yet: pull it now (audited as a snapshot).
+        snapshot = create_snapshot(
+            session, ib, term_id, actor, phase=SnapshotPhase.ENROLLMENT
+        )
+    return _inputs_for(
+        session,
+        term_id,
+        base=base,
+        snapshot=snapshot,
+        sections=base.sections,
+        allow_day_changes_for=allow_day_changes_for,
+    )
+
+
+def build_local_inputs(
+    session: Session,
+    term_id: str,
+    sections: Mapping[SectionKey, SectionWriteDTO],
+    *,
+    allow_day_changes_for: Iterable[str] = (),
+) -> ReoptimisationInputs:
+    """The kernel input for a schedule the Registrar hand-edits - with no IB pull.
+
+    `sections` is the schedule being edited, which stands in for the approved
+    version's section set. Enrolments come from the term's latest
+    enrolment-phase snapshot when it has one, else from the snapshot the latest
+    approved version pins (else the term's latest snapshot): a hand edit reads
+    frozen data only, never live PeopleSoft.
+    """
+    base = latest_approved_version(session, term_id)
+    snapshot = latest_snapshot_for_term(session, term_id, phase=SnapshotPhase.ENROLLMENT)
+    if snapshot is None and base is not None and base.snapshot_id is not None:
+        snapshot = get_snapshot(session, base.snapshot_id)
+    if snapshot is None:
+        snapshot = latest_snapshot_for_term(session, term_id)
+    if snapshot is None:
+        raise SnapshotNotFound(f"term {term_id!r} has no snapshot to build the edit from")
+    return _inputs_for(
+        session,
+        term_id,
+        base=base,
+        snapshot=snapshot,
+        sections=sections,
+        allow_day_changes_for=allow_day_changes_for,
+    )
 
 
 # --- the re-optimisation ---------------------------------------------------------
@@ -341,49 +508,24 @@ def reoptimise(
     `ReoptimisationRequiresApprovedSchedule`, `ReoptimisationRequiresProjection`
     or `ReoptimisationInfeasible` (audited) before any proposal exists.
     """
-    base = latest_approved_version(session, term_id)
-    if base is None:
-        raise ReoptimisationRequiresApprovedSchedule(
-            f"term {term_id!r} has no approved schedule version to re-optimise from"
-        )
-    snapshot = latest_snapshot_for_term(session, term_id, phase=SnapshotPhase.ENROLLMENT)
-    if snapshot is None:
-        # Snapshot 2 has not been pulled yet: pull it now (audited as a snapshot).
-        snapshot = create_snapshot(
-            session, ib, term_id, actor, phase=SnapshotPhase.ENROLLMENT
-        )
-    setup, projection = _pinned_rules(session, term_id, base)
-
-    reference = _reference(base)
-    template = build_solve_input(snapshot, projection, setup)
-    overrides, students = _enrolment_inputs(snapshot, reference)
-    exempt = _exempt_section_ids(allow_day_changes_for, reference.keys)
-
-    output = solve(
-        SolveInput(
-            term=template.term,
-            sections=reference.sections,
-            rooms=template.rooms,
-            faculty=template.faculty,
-            # The pinned->kernel mapping yields no component links in Phase 1, so
-            # none are passed: the template's links name its own section ids.
-            overrides=overrides,
-            enrolled_students=students,
-            drift_reference=reference.placements,
-            allow_day_changes_for=exempt,
-            # The kernel default window (+/-60 minutes inside the same day, PRD
-            # §4) stands until the constraint configuration is configurable.
-        )
+    inputs = build_reoptimisation_inputs(
+        session, ib, term_id, actor, allow_day_changes_for=allow_day_changes_for
     )
+    base = inputs.base
+    snapshot = inputs.snapshot
+    reference = inputs.reference
+    exempt = inputs.solve_input.allow_day_changes_for
+
+    output = solve(inputs.solve_input)
     if output.status != "FEASIBLE" or output.assignment is None:
         _audit_infeasible(session, actor, term_id, snapshot, output)
-        raise ReoptimisationInfeasible(_diagnostic_detail(output))
+        raise ReoptimisationInfeasible(diagnostic_detail(output))
 
     resolved = [exception for exception in output.exceptions if exception.resolved]
     unresolved = [exception for exception in output.exceptions if not exception.resolved]
     drift = output.metrics.drift
 
-    proposed = _proposed_assignment(term_id, snapshot.id, reference, output.assignment)
+    proposed = proposed_assignment(term_id, snapshot.id, reference, output.assignment)
     impact = ImpactReport.from_solve(
         output.metrics,
         output.diagnostic,
@@ -412,7 +554,7 @@ def reoptimise(
             "term_id": term_id,
             "proposal_id": str(proposal.id),
             "status": proposal.status,
-            "base_version_id": str(base.id),
+            "base_version_id": str(base.id) if base is not None else None,
             "snapshot_id": str(snapshot.id),
             "allow_day_changes_for": list(exempt),
             "drift": drift.model_dump(mode="json") if drift is not None else None,
@@ -433,13 +575,13 @@ def reoptimise(
 # --- building and recording the outcome --------------------------------------------
 
 
-def _proposed_assignment(
+def proposed_assignment(
     term_id: str,
     snapshot_id: uuid.UUID,
-    reference: _Reference,
+    reference: ReferenceSchedule,
     assignment: dict[str, Placement],
 ) -> ScheduleAssignment:
-    """The re-optimised schedule as a `ScheduleAssignment` (PeopleSoft writes)."""
+    """A solved assignment as the `ScheduleAssignment` (PeopleSoft writes)."""
     sections: dict[SectionKey, SectionWriteDTO] = {}
     for section_id, key in reference.keys.items():
         place = assignment.get(section_id)
@@ -455,7 +597,8 @@ def _proposed_assignment(
     return ScheduleAssignment(term_id=term_id, snapshot_id=snapshot_id, sections=sections)
 
 
-def _diagnostic_detail(output) -> str:
+def diagnostic_detail(output) -> str:
+    """The kernel's diagnosis of an unsolvable term, as one line of its own data."""
     diagnostic = output.diagnostic
     if diagnostic is None:
         return f"the term has no feasible schedule ({output.status})"

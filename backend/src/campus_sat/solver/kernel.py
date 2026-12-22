@@ -26,6 +26,10 @@ Pure kernel: no database, no HTTP, no PeopleSoft. It guarantees:
 - **Infeasibility** yields a diagnostic, never a broken schedule: a
   minimal-relaxation pass names the conflicting constraint families and the
   courses they touch.
+- **Weights** are configuration: `SolveInput.weights` carries the soft-objective
+  weights a schedule is scored with (a named weight profile's numbers), so two
+  profiles over the same term can score - and choose - different schedules. An
+  input without weights is scored with the Phase 1 defaults below, unchanged.
 
 Modelling: one boolean `x[section, room, faculty, day_slot]` per candidate
 placement (a section's `meetings_per_week` days share one start/end time).
@@ -48,6 +52,7 @@ from campus_sat.solver.models import (
     DriftKind,
     DriftSummary,
     Faculty,
+    ObjectiveWeights,
     Overload,
     OverrideException,
     Placement,
@@ -62,14 +67,17 @@ from campus_sat.solver.models import (
 # --- configuration -------------------------------------------------------------
 
 #: Soft objective weights, the Phase 1 defaults: institute variance is
-#: configuration, so these are named and in one place rather than buried.
-PREFERENCE_WEIGHT = 1  # per meeting on a day the faculty member did not prefer
-SPREAD_WEIGHT = 1  # per pair of consecutive days one section meets on
+#: configuration, so these are named and in one place rather than buried. A
+#: solve may carry its own `SolveInput.weights` (a weight profile's numbers);
+#: the defaults below are what an input without weights is scored with.
+DEFAULT_WEIGHTS = ObjectiveWeights()
+PREFERENCE_WEIGHT = DEFAULT_WEIGHTS.preference  # per meeting on a non-preferred day
+SPREAD_WEIGHT = DEFAULT_WEIGHTS.spread  # per pair of consecutive teaching days
 #: Drift weights, per student enrolled in the moved section (the penalty is the
 #: moved section's weight x its students). A changed teaching day outweighs a
 #: same-day start-time move; neither outweighs an unresolved override clash.
-TIME_SHIFT_WEIGHT_PER_STUDENT = 10
-DAY_CHANGE_WEIGHT_PER_STUDENT = 50
+TIME_SHIFT_WEIGHT_PER_STUDENT = DEFAULT_WEIGHTS.time_shift_per_student
+DAY_CHANGE_WEIGHT_PER_STUDENT = DEFAULT_WEIGHTS.day_change_per_student
 #: Reported soft penalty of one Registrar-override pair left clashing, and of
 #: one overloaded hour. Both are lexicographically protected in the objective.
 OVERRIDE_CLASH_PENALTY = 1_000_000.0
@@ -220,7 +228,12 @@ def _drift_kind(reference: Placement, place: Placement) -> DriftKind | None:
 
 
 def _drift_cost(
-    reference: Placement | None, days: tuple[str, ...], start_min: int, end_min: int, students: int
+    reference: Placement | None,
+    days: tuple[str, ...],
+    start_min: int,
+    end_min: int,
+    students: int,
+    weights: ObjectiveWeights,
 ) -> int:
     """The soft drift a candidate costs: its kind's weight x the students in it."""
     if reference is None or students < 1:
@@ -236,9 +249,9 @@ def _drift_cost(
         ),
     )
     if moved is DriftKind.DAY_CHANGE:
-        return DAY_CHANGE_WEIGHT_PER_STUDENT * students
+        return weights.day_change_per_student * students
     if moved is DriftKind.TIME_SHIFT:
-        return TIME_SHIFT_WEIGHT_PER_STUDENT * students
+        return weights.time_shift_per_student * students
     return 0
 
 
@@ -321,16 +334,18 @@ def _add_pair_no_overlap(
         model.Add(slack == 0)
 
 
-def _candidate_cost(faculty: Faculty, days: tuple[str, ...], positions: dict[str, int]) -> int:
+def _candidate_cost(
+    faculty: Faculty, days: tuple[str, ...], positions: dict[str, int], weights: ObjectiveWeights
+) -> int:
     cost = 0
     if faculty.preferred_days:
-        cost += PREFERENCE_WEIGHT * sum(1 for day in days if day not in faculty.preferred_days)
+        cost += weights.preference * sum(1 for day in days if day not in faculty.preferred_days)
     adjacent = sum(
         1
         for before, after in itertools.pairwise(days)
         if positions[after] == positions[before] + 1
     )
-    return cost + SPREAD_WEIGHT * adjacent
+    return cost + weights.spread * adjacent
 
 
 def _add_time_exclusivity(
@@ -425,6 +440,7 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
     references = inp.drift_reference or {}
     enrolled = _students_by_section(inp)
     drift_rules = DRIFT_RULES in relaxed
+    weights = inp.weights if inp.weights is not None else DEFAULT_WEIGHTS
 
     for section in inp.sections:
         effective = inp.effective(section)
@@ -467,8 +483,10 @@ def _build(inp: SolveInput, *, relaxed: Relaxed = frozenset()) -> _Built | None:
                             days=days,
                             start_min=start_min,
                             end_min=end_min,
-                            cost=_candidate_cost(faculty, days, positions)
-                            + _drift_cost(reference, days, start_min, end_min, students),
+                            cost=_candidate_cost(faculty, days, positions, weights)
+                            + _drift_cost(
+                                reference, days, start_min, end_min, students, weights
+                            ),
                         )
                         candidates.append(
                             (
