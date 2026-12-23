@@ -132,6 +132,24 @@ Tracked register of **Minor** findings deferred from per-task reviews (see `2026
 | T8-12 | 8 | `schedule/options.py` | Profiles can produce identical schedules when an unresolved override pair dominates and grid offers no legal move | open |
 | T8-13 | 8 | `setup/validation.py` / `solver/job_runner.py` | `preference_violations` always 0 through the workflow seam: preferred days never published/pinned | open |
 | T8-14 | 8 | `schedule/versions.py` | Module docstring still lists kernel "unmet demand" in ImpactReport (now `unplaced_sections` / projection demand) | open |
+| T9-01 | 9 | `frontend/src/screens/AuditLedger.tsx` | Effect keyed on callback fires a query per keystroke in filter fields; explicit Refresh disabled while in flight | open |
+| T9-02 | 9 | `frontend/src/api/client.ts` | `WEIGHT_PROFILES`, `TERMINAL_SOLVE_STATUSES`, `OUTCOMES` duplicated as UI constants (no `/api/weight-profiles` route yet) | open |
+| T9-03 | 9 | `frontend/src/components/impact.tsx` / `ProjectionReview.tsx` | Display sums derived in the UI from server values (unmet totals); server-side `unmet_total` would keep the boundary crisp | open |
+| T9-04 | 9 | `frontend/src/screens/ProjectionReview.tsx` | Malformed capacity lines silently dropped (falls back to default capacity instead of refusing) | open |
+| T9-05 | 9 | `frontend/src/screens/ScheduleOptions.tsx` | Raw `<input type="checkbox">` — only non-shadcn control in the six screens | open |
+| T9-06 | 9 | `export/service.py` | Option pin / `version.impact_report` written in a second transaction after `approve()` committed (crash window) | open |
+| T9-07 | 9 | `schedule/versions.py` | Export stage inferred from `base_version_id is not None` (explicit stage on proposal/version would be clearer) | open |
+| T9-08 | 9 | `api/audit.py` | Same ledger, two authorization bars: `GET /api/audit` needs `AUDIT_VIEW` + actor; section-history route is open | open |
+| T9-09 | 9 | `api/approvals.py` | Missing base version surfaces as 404 "unknown schedule version <base id>" (blames caller's path param) | open |
+| T9-10 | 9 | `schedule/options.py` | Unused `impact` property; FEASIBLE/INFEASIBLE declared twice (StrEnum + `Literal`) | open |
+| T9-11 | 9 | `schedule/options.py` | Stale option rows persist for a deterministic option id; no superseded/expired state | open |
+| T9-12 | 9 | `tests/workflow/test_final_export_rollback.py` | Test helper `latest_proposal()` has no created_at tiebreaker; local helper named same as production `record_option` | open |
+| T9-13 | 9 | `audit/history.py` | Section chain explains placements, not decisions: option approval / exception edit write option/proposal-keyed rows only | open |
+| T9-14 | 9 | `export/service.py` | Repeat exports (incl. `ALREADY_APPLIED`) accumulate per-section export rows | open |
+| T9-15 | 9 | (test output) | Starlette/httpx `TestClient` deprecation warning still present (pre-existing) | open |
+| T9-16 | 9 | `frontend/src/App.tsx` | Hash navigation read once; no `hashchange` listener | open |
+| T9-17 | 9 | `frontend/src/screens/SolveJobs.tsx` | Continuous-polling toggle's `disabled` omits `busy` (pre-existing, unchanged) | open |
+| T9-18 | 9 | operator workflow | Rollback export requires the Registrar to re-pull `?phase=enrollment` after the schedule-in-force export (divergence gate pins the latest enrolment snapshot) — documented behaviour, confirm before pilot | open |
 
 ## Review-ruled follow-ups (not minors)
 
