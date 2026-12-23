@@ -243,6 +243,25 @@ def next_schedule_version_number(session: Session, term_id: str) -> int:
     return (latest or 0) + 1
 
 
+class ExportStage(StrEnum):
+    """Which point of the term's workflow an approved schedule belongs to.
+
+    `PROVISIONAL` is the term's first approved schedule: the schedule in force
+    before teaching starts. `FINAL` is any approved schedule that supersedes an
+    earlier one - an approved re-optimisation option, a Registrar hand edit, or
+    a rollback - each of which names the schedule it replaces in its
+    `base_version_id`.
+    """
+
+    PROVISIONAL = "PROVISIONAL"
+    FINAL = "FINAL"
+
+
+def export_stage(version: ScheduleVersion) -> ExportStage:
+    """The workflow stage of an approved schedule: provisional, or final."""
+    return ExportStage.FINAL if version.base_version_id is not None else ExportStage.PROVISIONAL
+
+
 class ScheduleVersionView(BaseModel):
     """One approved schedule version, as approval returns it."""
 
@@ -250,9 +269,17 @@ class ScheduleVersionView(BaseModel):
     term_id: str
     version: int
     proposal_id: uuid.UUID | None
+    #: The approved schedule this version supersedes (None for the term's first).
+    base_version_id: uuid.UUID | None = None
     snapshot_id: uuid.UUID | None
+    #: `PROVISIONAL` for the term's first approved schedule, `FINAL` once it
+    #: supersedes one: what an export of this version records against each section.
+    stage: ExportStage = ExportStage.PROVISIONAL
     approved_by: str | None
     approved_at: str | None
+    #: The impact report approval pinned on this version: what the Registrar
+    #: approved it on. None for a version no approval produced.
+    impact_report: ImpactReport | None = None
     #: The sections the version writes, keyed by canonical section reference.
     sections: dict[str, SectionWriteDTO]
     section_count: int
@@ -265,10 +292,17 @@ def to_version_view(version: ScheduleVersion) -> ScheduleVersionView:
         term_id=version.term_id,
         version=version.version,
         proposal_id=version.proposal_id,
+        base_version_id=version.base_version_id,
         snapshot_id=version.snapshot_id,
+        stage=export_stage(version),
         approved_by=version.approved_by,
         approved_at=(
             iso_utc(version.approved_at) if version.approved_at is not None else None
+        ),
+        impact_report=(
+            ImpactReport.model_validate(version.impact_report)
+            if version.impact_report
+            else None
         ),
         sections={section_ref(key): write for key, write in sections.items()},
         section_count=len(sections),

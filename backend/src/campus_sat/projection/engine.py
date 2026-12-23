@@ -12,6 +12,11 @@ Section math (PRD §7.3), per course:
 
 Overrides never edit a version in place: each one appends a new
 `ProjectionVersion` referencing the previous one, and is audited.
+
+Every projected section is also recorded in the audit ledger under its own
+canonical reference (`audit.history`): the projection is where a section's
+history starts, and the sections an override adds or drops are what a reader of
+that history needs to see.
 """
 
 from __future__ import annotations
@@ -28,9 +33,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from campus_sat.audit.history import record_section_event
 from campus_sat.audit.ledger import append_audit
 from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot
-from campus_sat.ib.contracts import CourseOfferingDTO, RequirementProgressDTO, StudentDTO
+from campus_sat.ib.contracts import (
+    CourseOfferingDTO,
+    RequirementProgressDTO,
+    SectionKey,
+    StudentDTO,
+)
 from campus_sat.projection.tiers import (
     TIER_ORDER,
     Tier,
@@ -39,6 +50,7 @@ from campus_sat.projection.tiers import (
     skipped_gates,
 )
 from campus_sat.rbac.capabilities import Actor
+from campus_sat.schedule.versions import section_key
 from campus_sat.timeutil import iso_utc
 
 #: Seats per section used when the caller supplies no target for a course.
@@ -345,6 +357,15 @@ def _version_payload(result: ProjectionResult) -> dict:
 # --- persistence: versions and overrides ---------------------------------------
 
 
+def projected_sections(term_id: str, course_id: str, sections: int) -> list[SectionKey]:
+    """The `(Term, Course, Section)` keys a course's `sections` projected sections name.
+
+    Phase 1 numbers a course's sections `001`, `002`, ... in order, which is the
+    numbering the solve and the export write to PeopleSoft.
+    """
+    return [section_key(term_id, course_id, f"{index:03d}") for index in range(1, sections + 1)]
+
+
 def get_projection_version(session: Session, projection_version_id: uuid.UUID) -> ProjectionVersion:
     version = session.get(ProjectionVersion, projection_version_id)
     if version is None:
@@ -382,6 +403,7 @@ def create_projection_version(
     )
     session.add(version)
     session.flush()
+    _record_projected_sections(session, actor, version, result, snapshot, setup)
 
     append_audit(
         session,
@@ -399,6 +421,46 @@ def create_projection_version(
     )
     session.commit()
     return version
+
+
+def _record_projected_sections(
+    session: Session,
+    actor: Actor,
+    version: ProjectionVersion,
+    result: ProjectionResult,
+    snapshot: Snapshot,
+    setup: SetupVersion,
+) -> None:
+    """One ledger row per projected section: where that section's history starts.
+
+    Written before the projection's own row, so the summary is the last word on
+    the version and a section's chain reads PROJECTED first.
+    """
+    for course_id in sorted(result.courses):
+        course = result.courses[course_id]
+        for key in projected_sections(version.term_id, course_id, course.sections):
+            record_section_event(
+                session,
+                actor=actor,
+                action="PROJECTED",
+                key=key,
+                before=None,
+                after={
+                    "term_id": version.term_id,
+                    "projection_version_id": str(version.id),
+                    "version": version.version,
+                    "course_id": key.course_id,
+                    "section": key.section,
+                    "sections": course.sections,
+                    "students_by_tier": {
+                        tier.value: course.students_by_tier[tier]
+                        for tier in TIER_ORDER
+                        if tier in course.students_by_tier
+                    },
+                    "snapshot_id": str(snapshot.id),
+                    "setup_version_id": str(setup.id),
+                },
+            )
 
 
 def override_projection(
@@ -457,6 +519,7 @@ def override_projection(
     )
     session.add(version)
     session.flush()
+    _record_overridden_sections(session, actor, version, course_id, previous_sections, sections)
 
     append_audit(
         session,
@@ -473,6 +536,45 @@ def override_projection(
     )
     session.commit()
     return version
+
+
+def _record_overridden_sections(
+    session: Session,
+    actor: Actor,
+    version: ProjectionVersion,
+    course_id: str,
+    previous_sections: int,
+    sections: int,
+) -> None:
+    """One ledger row per section this override adds or drops for the course.
+
+    A course's projected sections are a range (`001` .. count): an override that
+    raises the count adds the sections above the old count, one that lowers it
+    drops the sections above the new one. Written before the override's own row.
+    """
+    before = projected_sections(version.term_id, course_id, previous_sections)
+    after = projected_sections(version.term_id, course_id, sections)
+    changes = [(key, "added") for key in after if key not in before]
+    changes += [(key, "removed") for key in before if key not in after]
+    for key, change in changes:
+        record_section_event(
+            session,
+            actor=actor,
+            action="PROJECTION_OVERRIDDEN",
+            key=key,
+            before={"sections": previous_sections},
+            after={
+                "term_id": version.term_id,
+                "projection_version_id": str(version.id),
+                "version": version.version,
+                "course_id": course_id,
+                "section": key.section,
+                "change": change,
+                "sections": sections,
+                "previous_sections": previous_sections,
+                "reason": version.reason,
+            },
+        )
 
 
 def to_version_view(version: ProjectionVersion) -> ProjectionVersionView:

@@ -11,16 +11,26 @@ profile's weights. Each profile yields one `ScheduleOption`:
   `ImpactReport` - the kernel's metrics plus the diff against the provisional;
 - an **infeasible** profile carries the kernel's `Diagnostic` and no proposal,
   and never blocks the comparison of the feasible profiles.
+
+Every option of a comparison is also recorded (`ScheduleOptionRow`), because an
+option is what the Registrar *approves*: `approve_option` names the option, pins
+the impact report it was generated with on the schedule version approval creates,
+and refuses an infeasible option that has no schedule to approve. The option's id
+is deterministic, so re-running the same profile over the same schedule names the
+same option.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable
+from datetime import datetime
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy.orm import Session
+from sqlalchemy import JSON, DateTime, String, Uuid
+from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from campus_sat.audit.ledger import append_audit
 from campus_sat.config.weight_profiles import (
@@ -29,6 +39,7 @@ from campus_sat.config.weight_profiles import (
     get_weight_profile,
     objective_weights,
 )
+from campus_sat.db.models import Base, utcnow
 from campus_sat.export.service import create_proposal
 from campus_sat.ib.adapter import IBAdapter
 from campus_sat.rbac.capabilities import Actor
@@ -44,6 +55,13 @@ from campus_sat.solver.models import Diagnostic
 
 #: Namespace for the deterministic id of one option in a comparison.
 _OPTION_NAMESPACE = uuid.UUID("7d3b1c1e-5a0c-4d2e-9a51-2b7c0f0d8e11")
+
+
+class ScheduleOptionStatus(StrEnum):
+    """`FEASIBLE` carries an unapproved proposal; `INFEASIBLE` only its diagnosis."""
+
+    FEASIBLE = "FEASIBLE"
+    INFEASIBLE = "INFEASIBLE"
 
 
 class ScheduleOption(BaseModel):
@@ -63,6 +81,92 @@ class ScheduleOption(BaseModel):
     status: Literal["FEASIBLE", "INFEASIBLE"]
     impact: ImpactReport
     diagnostic: Diagnostic | None = None
+
+
+# --- the option record the Registrar approves ------------------------------------
+
+
+class OptionNotFound(LookupError):
+    """No option with that id."""
+
+
+class OptionNotApprovable(ValueError):
+    """The option has no schedule the Registrar can approve."""
+
+
+class ScheduleOptionRow(Base):
+    """One weight-profile option, as the Registrar approves it.
+
+    `impact_report` is the option's own immutable impact report, exactly as the
+    solve produced it: approval pins it on the schedule version it creates, so
+    the version carries the report the Registrar actually approved rather than
+    one recomputed later. `proposal_id` is the unapproved proposal a feasible
+    option materialised (an infeasible option has none). The approval columns are
+    workflow state, like a proposal's: they record the Registrar's decision and
+    the immutable version it produced.
+    """
+
+    __tablename__ = "schedule_options"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    term_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    profile_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    proposal_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    impact_report: Mapped[dict] = mapped_column(JSON, nullable=False)
+    diagnostic: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    approved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    schedule_version_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+
+    @property
+    def impact(self) -> ImpactReport:
+        return ImpactReport.model_validate(self.impact_report or {})
+
+
+def get_option(session: Session, option_id: uuid.UUID) -> ScheduleOptionRow:
+    option = session.get(ScheduleOptionRow, option_id)
+    if option is None:
+        raise OptionNotFound(str(option_id))
+    return option
+
+
+def record_option(
+    session: Session, option: ScheduleOption, *, term_id: str, actor: Actor
+) -> ScheduleOptionRow:
+    """Store `option` so approval can name it.
+
+    An option already recorded under the same id is left as it is: the id is
+    deterministic, so this is the same profile over the same schedule (an
+    infeasible profile gets the same id on every comparison of the term).
+    """
+    existing = session.get(ScheduleOptionRow, option.option_id)
+    if existing is not None:
+        return existing
+    row = ScheduleOptionRow(
+        id=option.option_id,
+        term_id=term_id,
+        profile_id=option.profile_id,
+        proposal_id=option.proposal_id,
+        status=option.status,
+        impact_report=option.impact.model_dump(mode="json"),
+        diagnostic=(
+            option.diagnostic.model_dump(mode="json")
+            if option.diagnostic is not None
+            else None
+        ),
+        created_by=actor.actor_id,
+        approved_by=None,
+        approved_at=None,
+        schedule_version_id=None,
+    )
+    session.add(row)
+    session.flush()
+    return row
 
 
 def option_id_for(term_id: str, profile_id: str, proposal_id: uuid.UUID | None) -> uuid.UUID:
@@ -86,7 +190,8 @@ def generate_options(
     `build_reoptimisation_inputs`): a term with no approved schedule or no
     projection raises there before any solve, and an unknown profile id raises
     `UnknownWeightProfile` before the term is even read. Feasible profiles each
-    create an unapproved proposal; infeasible ones are returned in place.
+    create an unapproved proposal; infeasible ones are returned in place. Every
+    option is recorded, so the one the Registrar approves can be named by id.
     """
     profiles = [get_weight_profile(profile_id) for profile_id in dict.fromkeys(profile_ids)]
     inputs = build_reoptimisation_inputs(
@@ -95,6 +200,8 @@ def generate_options(
     options = {
         profile.id: generate_option(session, inputs, profile, actor) for profile in profiles
     }
+    for option in options.values():
+        record_option(session, option, term_id=inputs.term_id, actor=actor)
     _audit_comparison(session, actor, inputs, options)
     return options
 

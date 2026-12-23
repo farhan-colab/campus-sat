@@ -28,7 +28,17 @@ and returns a persisted `ExportBatch` with one outcome per touched section:
    enrollment-free.
 
 Every batch and every transition is audited (`PROPOSAL_CREATED`,
-`PROPOSAL_APPROVED`, `EXPORT_RUN`).
+`PROPOSAL_APPROVED`, `EXPORT_RUN`), and every section a batch applied carries its
+own ledger row (`PROVISIONAL_EXPORTED` for the term's first approved schedule,
+`FINAL_EXPORTED` once a version supersedes one, `SECTION_REMOVED` for a section
+the version omits), so one section's whole life is reconstructible from the
+ledger (`audit.history`).
+
+`approve_option` is how a re-optimisation option becomes the term's final
+schedule: the ordinary `approve` of the option's proposal, pinning the option's
+own impact report on the version it creates. `rollback` restores a schedule an
+approved version superseded - as a *new* proposal, so it takes the same approve
+and export cycle rather than editing anything in place.
 """
 
 from __future__ import annotations
@@ -41,6 +51,7 @@ from typing import TypeVar
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from campus_sat.audit.history import SECTION_REMOVED_ACTION, record_section_event
 from campus_sat.audit.ledger import append_audit
 from campus_sat.db.models import Snapshot, utcnow
 from campus_sat.export.reconciliation import (
@@ -58,8 +69,9 @@ from campus_sat.ib.contracts import (
     SectionWriteResultDTO,
 )
 from campus_sat.rbac.capabilities import Actor
+from campus_sat.schedule.impact import ImpactReport, compute_impact
 from campus_sat.schedule.versions import (
-    ImpactReport,
+    ExportStage,
     MissingImpactReport,
     ProposalNotApprovable,
     ProposalStatus,
@@ -67,11 +79,12 @@ from campus_sat.schedule.versions import (
     ScheduleProposal,
     ScheduleVersion,
     diff_assignments,
+    export_stage,
     get_proposal,
     get_schedule_version,
     next_schedule_version_number,
 )
-from campus_sat.snapshots.service import get_snapshot
+from campus_sat.snapshots.service import SnapshotPhase, get_snapshot, latest_snapshot_for_term
 
 #: The IB result status that means the write (or removal) took effect.
 IB_OK = "OK"
@@ -215,6 +228,203 @@ def approve(session: Session, proposal_id: uuid.UUID, actor: Actor) -> ScheduleV
     )
     session.commit()
     return version
+
+
+# --- options: the final schedule the Registrar approves ----------------------------
+
+
+def approve_option(session: Session, option_id: uuid.UUID, actor: Actor) -> ScheduleVersion:
+    """Approve one weight-profile option: the Registrar's decision on its schedule.
+
+    Approval is the ordinary `approve` of the option's unapproved proposal - the
+    same gate, the same immutable version, the same export path - plus what the
+    option adds: the version pins the option's *own* impact report (the report
+    the Registrar chose it on), and the option record carries the decision. An
+    infeasible option has no schedule to approve (`OptionNotApprovable`); an
+    option already approved fails the proposal's own gate
+    (`ProposalNotApprovable`).
+    """
+    # Imported here: `schedule.options` imports this module's `create_proposal`.
+    from campus_sat.schedule.options import (
+        OptionNotApprovable,
+        ScheduleOptionStatus,
+        get_option,
+    )
+
+    option = get_option(session, option_id)
+    if option.status != ScheduleOptionStatus.FEASIBLE.value or option.proposal_id is None:
+        raise OptionNotApprovable(
+            f"option {option_id} is {option.status}: only a feasible option has a schedule "
+            "the Registrar can approve"
+        )
+    before = {
+        "status": option.status,
+        "approved_by": option.approved_by,
+        "schedule_version_id": option.schedule_version_id,
+    }
+
+    version = approve(session, option.proposal_id, actor)
+    version.impact_report = option.impact_report
+    option.approved_by = actor.actor_id
+    option.approved_at = version.approved_at
+    option.schedule_version_id = version.id
+    append_audit(
+        session,
+        actor=actor,
+        action="OPTION_APPROVED",
+        entity="schedule_option",
+        entity_id=str(option_id),
+        before=before,
+        after={
+            "option_id": str(option_id),
+            "term_id": option.term_id,
+            "profile_id": option.profile_id,
+            "proposal_id": str(option.proposal_id),
+            "schedule_version_id": str(version.id),
+            "version": version.version,
+            "approved_by": actor.actor_id,
+            "section_count": len(version.sections),
+            "impact_report": _impact_summary(version.impact_report),
+        },
+    )
+    session.commit()
+    return version
+
+
+# --- rollback: the predecessor's schedule, as a new proposal -----------------------
+
+
+class RollbackRequiresApproval(ValueError):
+    """The schedule version to roll back from was never approved."""
+
+
+class RollbackHasNoPredecessor(ValueError):
+    """The version is the term's first approved schedule: there is nothing to restore."""
+
+
+class RollbackNotCurrent(ValueError):
+    """The term's schedule has moved past this version."""
+
+
+def rollback(session: Session, schedule_version_id: uuid.UUID, actor: Actor) -> ScheduleProposal:
+    """Propose the schedule `schedule_version_id` superseded, as a new proposal.
+
+    A rollback is never an edit: the new proposal's `proposed` is the predecessor
+    version's assignment and its `base` is the version in force, so the Registrar
+    approves it and export pushes it exactly as any other change - through the
+    approval gate and the idempotent, re-validated export path.
+
+    The proposal pins the freshest frozen picture of the term's PeopleSoft
+    sections the ledger holds (the term's latest enrolment-phase snapshot, else
+    the version's own), because pre-export re-validation compares PeopleSoft to
+    the pinned snapshot: when the schedule in force was exported after that
+    picture was taken, the Registrar refreshes it before the rollback exports.
+
+    Raises `RollbackRequiresApproval`, `RollbackHasNoPredecessor` or
+    `RollbackNotCurrent` - and `ScheduleVersionNotFound` - before any proposal
+    exists, and the pinned-input errors a term without a projection or snapshot
+    raises (`ReoptimisationRequiresProjection`, `SnapshotNotFound`).
+    """
+    # Imported here: `schedule.reexport` imports this module's `create_proposal`.
+    from campus_sat.schedule.reexport import latest_approved_version
+
+    version = get_schedule_version(session, schedule_version_id)
+    try:
+        _require_approved(session, version)
+    except ExportRequiresApproval as exc:
+        raise RollbackRequiresApproval(str(exc)) from exc
+    if version.base_version_id is None:
+        raise RollbackHasNoPredecessor(
+            f"schedule version {version.id} is the term's first approved schedule: "
+            "there is no predecessor to roll back to"
+        )
+    predecessor = get_schedule_version(session, version.base_version_id)
+    current = latest_approved_version(session, version.term_id)
+    if current is None or current.id != version.id:
+        in_force = f"version {current.version} is" if current is not None else "there is none"
+        raise RollbackNotCurrent(
+            f"schedule version {version.id} is no longer the term's schedule in force "
+            f"({in_force}): rolling back from it would revert the change that superseded it"
+        )
+
+    snapshot_id = _rollback_snapshot_id(session, version)
+    proposed = predecessor.assignment.model_copy(update={"snapshot_id": snapshot_id})
+    proposal = create_proposal(
+        session, version, proposed, _rollback_impact(session, version, predecessor), actor
+    )
+
+    append_audit(
+        session,
+        actor=actor,
+        action="ROLLBACK_PROPOSED",
+        entity="schedule_proposal",
+        entity_id=str(proposal.id),
+        before=None,
+        after={
+            "term_id": proposal.term_id,
+            "proposal_id": str(proposal.id),
+            "status": proposal.status,
+            "rolled_back_from_version_id": str(version.id),
+            "rolled_back_from_version": version.version,
+            "restored_version_id": str(predecessor.id),
+            "restored_version": predecessor.version,
+            "snapshot_id": str(snapshot_id) if snapshot_id is not None else None,
+            "section_count": len(proposed.sections),
+            "diff": proposal.diff,
+            "impact": _impact_summary(proposal.impact_report),
+        },
+    )
+    session.commit()
+    return proposal
+
+
+def _rollback_snapshot_id(session: Session, version: ScheduleVersion) -> uuid.UUID | None:
+    """The frozen picture of PeopleSoft a rollback is re-validated against.
+
+    The term's latest enrolment-phase snapshot when it has one - the picture of
+    PeopleSoft every post-Add/Drop decision reads - else the version's own.
+    """
+    latest = latest_snapshot_for_term(session, version.term_id, phase=SnapshotPhase.ENROLLMENT)
+    return latest.id if latest is not None else version.snapshot_id
+
+
+def _rollback_impact(
+    session: Session, version: ScheduleVersion, predecessor: ScheduleVersion
+) -> ImpactReport:
+    """What restoring `predecessor`'s placements costs against the schedule in force.
+
+    The diffed half of an impact report: the students, rooms and grid the pinned
+    inputs hold, the version in force as the reference and the restored placement
+    as the option. No solve runs, so the kernel's metrics stay at zero - a
+    rollback restores a placement a solve already produced.
+    """
+    # Imported here: `schedule.reexport` imports this module's `create_proposal`.
+    from campus_sat.schedule.reexport import build_local_inputs, reference_schedule
+
+    inputs = build_local_inputs(session, version.term_id, version.sections)
+    return compute_impact(
+        reference=reference_schedule(version.sections).placements,
+        option=reference_schedule(predecessor.sections).placements,
+        students=inputs.students,
+        unmet_demand=inputs.unmet_demand,
+        section_count=len(predecessor.sections),
+        rooms=inputs.solve_input.rooms,
+        building_by_room=inputs.room_buildings,
+        grid=inputs.solve_input.term,
+    )
+
+
+def _impact_summary(report: dict | None) -> dict:
+    """An impact report's headline figures, for a ledger row."""
+    report = report or {}
+    return {
+        "section_count": report.get("section_count"),
+        "hard_violations": report.get("hard_violations"),
+        "soft_penalty": report.get("soft_penalty"),
+        "clashes_created": report.get("clashes_created"),
+        "clashes_resolved": report.get("clashes_resolved"),
+        "students_affected": report.get("students_affected"),
+    }
 
 
 # --- export ---------------------------------------------------------------------
@@ -521,7 +731,7 @@ def _record_batch(
     reasons: dict[SectionKey, str],
     aborted: bool,
 ) -> ExportBatch:
-    """Persist one export batch and its `EXPORT_RUN` audit entry."""
+    """Persist one export batch, its section rows and its `EXPORT_RUN` audit entry."""
     batch = ExportBatch(
         id=uuid.uuid4(),
         schedule_version_id=version.id,
@@ -536,6 +746,7 @@ def _record_batch(
     )
     session.add(batch)
     session.flush()
+    _record_section_exports(session, version=version, batch=batch, actor=actor, outcomes=outcomes)
 
     append_audit(
         session,
@@ -560,3 +771,53 @@ def _record_batch(
     )
     session.commit()
     return batch
+
+
+def _record_section_exports(
+    session: Session,
+    *,
+    version: ScheduleVersion,
+    batch: ExportBatch,
+    actor: Actor,
+    outcomes: dict[SectionKey, Outcome],
+) -> None:
+    """One ledger row per section this batch applied, so each has a history chain.
+
+    Only a section the batch `APPLIED` (or found `ALREADY_APPLIED`) reached
+    PeopleSoft, so only those get a row of their own: a failed or diverged
+    section is in the batch's `EXPORT_RUN` row and never claims to have been
+    exported. The action names the stage: the term's first approved schedule
+    exports `PROVISIONAL_EXPORTED`, one that supersedes it `FINAL_EXPORTED`; a
+    section the version omits is `SECTION_REMOVED`, not exported.
+    """
+    stage: ExportStage = export_stage(version)
+    desired = version.sections
+    for key in _ordered_keys(set(outcomes)):
+        outcome = outcomes[key]
+        if outcome not in (Outcome.APPLIED, Outcome.ALREADY_APPLIED):
+            continue
+        write = desired.get(key)
+        record_section_event(
+            session,
+            actor=actor,
+            action=(
+                f"{stage.value}_EXPORTED" if write is not None else SECTION_REMOVED_ACTION
+            ),
+            key=key,
+            before=None,
+            after={
+                "term_id": version.term_id,
+                "stage": stage.value,
+                "schedule_version_id": str(version.id),
+                "version": version.version,
+                "export_batch_id": str(batch.id),
+                "outcome": outcome.value,
+                "snapshot_id": (
+                    str(version.snapshot_id) if version.snapshot_id is not None else None
+                ),
+                "capacity": write.capacity if write is not None else None,
+                "faculty_id": write.faculty_id if write is not None else None,
+                "room_id": write.room_id if write is not None else None,
+                "meeting_times": list(write.meeting_times) if write is not None else [],
+            },
+        )
