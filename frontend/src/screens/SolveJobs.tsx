@@ -98,11 +98,10 @@ export function SolveJobs({ actorId }: { actorId: string }) {
     });
   }
 
-  function poll() {
+  /** One GET of the job's current state. Continuous polling is the separate toggle. */
+  function pollOnce() {
     void run(async () => {
-      const polled = await getSolveJob(jobId.trim(), actorId);
-      setJob(polled);
-      if (!TERMINAL_SOLVE_STATUSES.includes(polled.status)) setPolling(true);
+      setJob(await getSolveJob(jobId.trim(), actorId));
     });
   }
 
@@ -163,7 +162,7 @@ export function SolveJobs({ actorId }: { actorId: string }) {
               value={jobId}
               onChange={(event) => setJobId(event.target.value)}
             />
-            <Button variant="outline" onClick={poll} disabled={busy || !jobId.trim()}>
+            <Button variant="outline" onClick={pollOnce} disabled={busy || !jobId.trim()}>
               Poll once
             </Button>
             <Button
