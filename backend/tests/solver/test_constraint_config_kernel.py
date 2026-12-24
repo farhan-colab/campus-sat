@@ -146,6 +146,48 @@ def test_a_config_window_takes_precedence_over_the_input_default():
     assert solve(instance, default_config()).status == "FEASIBLE"
 
 
+def test_faculty_time_preference_flipped_hard_is_diagnosed_as_itself():
+    """A hard preference conflict names the preference family, not section_exactly_one.
+
+    F1 prefers MON and is unavailable on MON, so a hard `faculty_time_preference`
+    leaves the section no legal day: the diagnostic must name the family that
+    actually blocks the term (and relaxing exactly that family makes it feasible).
+    """
+    out = solve(
+        preference_instance(),
+        config_with(faculty_time_preference={"kind": "hard"}),
+    )
+    assert out.status == "INFEASIBLE"
+    assert out.diagnostic.conflicting_constraints == ["faculty_time_preference"]
+    assert out.diagnostic.minimum_relaxations == ["relax faculty_time_preference"]
+    assert "section_exactly_one" not in out.diagnostic.conflicting_constraints
+
+
+def test_time_spread_flipped_hard_is_diagnosed_as_itself():
+    """A hard time-spread conflict names its own family, not section_exactly_one."""
+    instance = SolveInput(
+        term=TermGrid(days=["MON", "TUE"], slots_per_day_minutes=[(480, 600)]),
+        sections=[
+            SectionRequirement(
+                section_id="S1",
+                course_id="C1",
+                session_minutes=60,
+                meetings_per_week=2,
+            )
+        ],
+        rooms=[Room(room_id="R1", capacity=30, room_type="LECTURE")],
+        faculty=[Faculty(faculty_id="F1", qualified_courses=["C1"])],
+    )
+    # Soft: the only two-day pattern is consecutive, so it is priced not blocked.
+    assert solve(instance, default_config()).status == "FEASIBLE"
+
+    out = solve(instance, config_with(time_spread={"kind": "hard"}))
+    assert out.status == "INFEASIBLE"
+    assert out.diagnostic.conflicting_constraints == ["time_spread"]
+    assert out.diagnostic.minimum_relaxations == ["relax time_spread"]
+    assert "section_exactly_one" not in out.diagnostic.conflicting_constraints
+
+
 def test_contact_hour_limit_flipped_hard_forbids_overload():
     instance = SolveInput(
         term=TermGrid(days=["MON", "TUE"], slots_per_day_minutes=[(480, 600)]),

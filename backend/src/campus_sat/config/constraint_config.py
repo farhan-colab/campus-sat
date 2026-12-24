@@ -39,10 +39,11 @@ contact_hour_limit      soft   instructor contact-hour limit (high-penalty overl
 ======================= ====== ==================================================
 
 Two taxonomy entries are declared configuration but carry no Phase 1 kernel
-term: `section_ceiling` is enforced when projecting sections (PRD §7.3), and
-`room_utilisation_affinity` is off by default because the Phase 1 `SolveInput`
-carries no building/hours data to price it. Both are recorded, versioned and
-audited exactly like the rest so a later kernel can consume them.
+term: `section_ceiling` is enforced when projecting sections (PRD §7.3) and the
+projection reads its kind, enabled flag and weight (`projection.engine.project`),
+and `room_utilisation_affinity` is off by default because the Phase 1
+`SolveInput` carries no building/hours data to price it. Both are recorded,
+versioned and audited exactly like the rest so a later kernel can consume them.
 
 A hard constraint flipped to `soft` becomes a penalty at its `weight` (per
 violation); a soft constraint disabled stops contributing to the objective; a
@@ -276,7 +277,8 @@ def default_constraints() -> list[ConstraintDef]:
             statement=(
                 "A course's section count respects the projected section ceiling "
                 "(PRD §7.3, including the qualified-instructor cap); enforced when the "
-                "projection is computed."
+                "projection is computed, and the projection reads this constraint's "
+                "kind (hard caps / soft prices the excess), enabled flag and weight."
             ),
             kind="hard",
             weight=DEFAULT_HARD_SOFT_WEIGHT,

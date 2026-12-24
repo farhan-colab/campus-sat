@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, 
 from sqlalchemy.orm import Session
 
 from campus_sat.api.deps import ActorDep, SessionDep
+from campus_sat.config.constraint_config import current_constraint_config
 from campus_sat.db.models import SetupVersion, Snapshot
 from campus_sat.projection.engine import (
     CreateProjectionResult,
@@ -112,7 +113,10 @@ def create_term_projection(
     """Project sections per course, pinned to a snapshot and setup version.
 
     `snapshot_id` defaults to the term's latest snapshot and `setup_version_id`
-    to the latest published setup; the created version records both.
+    to the latest published setup; the created version records both. The
+    projection reads the current published constraint configuration, so the
+    `section_ceiling` constraint's kind/enabled/weight governs the instructor-cap
+    ceiling (no published configuration -> the hard default ceiling).
     """
     require_capability(actor, Capability.PROJECTION_OVERRIDE)
     request = body if body is not None else ProjectionRequest()
@@ -123,6 +127,7 @@ def create_term_projection(
         setup,
         instructor_capacity=request.instructor_capacity,
         section_capacity=request.section_capacity,
+        config=current_constraint_config(session),
     )
     version = create_projection_version(
         session,

@@ -365,9 +365,23 @@ export function Setup({ actorId }: { actorId: string }) {
   }
 
   function publish() {
+    const { draft, parseIssues } = buildDraft();
+    if (parseIssues.length) {
+      // Publishing must never silently ignore what is on screen: a parse error
+      // stops it before anything is sent, exactly like Save draft.
+      setIssues(parseIssues);
+      setError(null);
+      setPublished(null);
+      setNotice("Not published: fix the validation errors first.");
+      return;
+    }
     setBusy(true);
     void (async () => {
       try {
+        // What is published is what the form shows: validate and save the draft
+        // first, then publish that saved draft. Either step failing aborts.
+        const saved = await putSetupDraft(actorId, draft, params());
+        applyDraft(saved);
         const result = await publishSetup(actorId, params());
         setPublished(result);
         setIssues([]);
@@ -375,6 +389,7 @@ export function Setup({ actorId }: { actorId: string }) {
         setNotice("Published: a new immutable setup version is in force.");
       } catch (err) {
         setIssues(validationIssues(err));
+        setError(null);
         setPublished(null);
         setNotice("Not published.");
       } finally {

@@ -109,6 +109,8 @@ FACULTY_NO_OVERLAP = "faculty_no_overlap"
 FACULTY_UNAVAILABILITY = "faculty_unavailability"
 COMPONENT_LINK = "component_link"
 STUDENT_NO_CLASH = "student_no_clash"
+FACULTY_TIME_PREFERENCE = "faculty_time_preference"
+TIME_SPREAD = "time_spread"
 DRIFT_RULES = "drift_rules"
 TERM_GRID = "term_grid"
 CONTACT_HOURS = "contact_hours"
@@ -118,6 +120,9 @@ CONTACT_HOURS = "contact_hours"
 #: limits be exceeded, which only matters when `SolveInput.allow_overload` is
 #: False. `DRIFT_RULES` relaxes the no-day-change rule and the drift window, so
 #: a reference day the term grid no longer allows is named as the conflict.
+#: `FACULTY_TIME_PREFERENCE` and `TIME_SPREAD` are relaxable because the
+#: configuration may run them hard (candidate exclusion); relaxing them drops
+#: that exclusion so a term they alone block is diagnosed as them.
 #: `SECTION_EXACTLY_ONE` is never relaxed: dropping sections is not a
 #: relaxation, it is not solving the term.
 RELAXABLE_FAMILIES: tuple[str, ...] = (
@@ -130,6 +135,8 @@ RELAXABLE_FAMILIES: tuple[str, ...] = (
     ROOM_NO_OVERLAP,
     COMPONENT_LINK,
     STUDENT_NO_CLASH,
+    FACULTY_TIME_PREFERENCE,
+    TIME_SPREAD,
     DRIFT_RULES,
     CONTACT_HOURS,
 )
@@ -141,7 +148,8 @@ Relaxed = frozenset[str]
 # Every kernel constraint family is governed by one configuration key of the
 # frozen taxonomy (`config.constraint_config`). `room_eligibility` also carries
 # the room's exclusivity (one section at a time); a room's seat capacity is
-# `room_capacity`. `section_ceiling` is enforced by the projection, not here.
+# `room_capacity`. `section_ceiling` is enforced by the projection, which reads
+# its configured kind/enabled/weight (`projection.engine.project`).
 
 ROOM_CAPACITY_CONFIG = "room_capacity"
 ROOM_ELIGIBILITY_CONFIG = "room_eligibility"
@@ -167,6 +175,8 @@ FAMILY_CONFIG_KEYS: dict[str, str] = {
     STUDENT_NO_CLASH: STUDENT_NO_CLASH_CONFIG,
     COMPONENT_LINK: LECTURE_LAB_LINKAGE_CONFIG,
     TERM_GRID: TERM_DATES_CONFIG,
+    FACULTY_TIME_PREFERENCE: FACULTY_TIME_PREFERENCE_CONFIG,
+    TIME_SPREAD: TIME_SPREAD_CONFIG,
     DRIFT_RULES: DRIFT_CONFIG,
     CONTACT_HOURS: CONTACT_HOUR_LIMIT_CONFIG,
 }
@@ -231,9 +241,11 @@ class _Policy:
         """Whether a family is a hard constraint the diagnostic may relax.
 
         Matches exactly what `_build` enforces hard: the contact-hour limit is
-        hard when configured hard or when the input disallows overloads, and the
+        hard when configured hard or when the input disallows overloads, the
         drift rules are hard whenever the drift constraint is on (its `soft`
-        kind prices moves, but the no-day-change rule and the window are hard).
+        kind prices moves, but the no-day-change rule and the window are hard),
+        and every other family (the preference and spread families among them)
+        is hard exactly when its configuration runs it hard.
         """
         if family == CONTACT_HOURS:
             return self.contact_mode() == Hard
@@ -450,21 +462,6 @@ def _drift_cost(
         return policy.day_change_weight() * students
     if moved is DriftKind.TIME_SHIFT:
         return policy.time_shift_weight() * students
-    return 0
-    moved = drift_kind(
-        reference,
-        Placement(
-            room_id=reference.room_id,
-            faculty_id=reference.faculty_id,
-            days=list(days),
-            start_min=start_min,
-            end_min=end_min,
-        ),
-    )
-    if moved is DriftKind.DAY_CHANGE:
-        return weights.day_change_per_student * students
-    if moved is DriftKind.TIME_SHIFT:
-        return weights.time_shift_per_student * students
     return 0
 
 
@@ -763,6 +760,10 @@ def _build(inp: SolveInput, policy: _Policy, *, relaxed: Relaxed = frozenset()) 
         faculty_unavailability_mode == Hard and FACULTY_UNAVAILABILITY not in relaxed
     )
     hard_term_dates = term_dates_mode == Hard and TERM_GRID not in relaxed
+    hard_preference = (
+        preference_mode == Hard and FACULTY_TIME_PREFERENCE not in relaxed
+    )
+    hard_spread = spread_mode == Hard and TIME_SPREAD not in relaxed
 
     soft_room_capacity = policy.soft_weight(ROOM_CAPACITY_CONFIG)
     soft_room_eligibility = policy.soft_weight(ROOM_ELIGIBILITY_CONFIG)
@@ -823,9 +824,9 @@ def _build(inp: SolveInput, policy: _Policy, *, relaxed: Relaxed = frozenset()) 
                         pref_violations, adjacent, preference_cost = _preference_and_spread(
                             faculty, days, positions, policy
                         )
-                        if preference_mode == Hard and pref_violations:
+                        if hard_preference and pref_violations:
                             continue
-                        if spread_mode == Hard and adjacent:
+                        if hard_spread and adjacent:
                             continue
                         cost = (
                             faculty_penalty
@@ -1064,8 +1065,11 @@ def _verify(
     term_dates_hard = policy.mode(TERM_DATES_CONFIG) == Hard
     lecture_lab_linkage_hard = policy.mode(LECTURE_LAB_LINKAGE_CONFIG) == Hard
     student_no_clash_hard = policy.mode(STUDENT_NO_CLASH_CONFIG) == Hard
+    faculty_time_preference_hard = policy.mode(FACULTY_TIME_PREFERENCE_CONFIG) == Hard
+    time_spread_hard = policy.mode(TIME_SPREAD_CONFIG) == Hard
     drift_active = policy.mode(DRIFT_CONFIG) != Off
     drift_window = policy.drift_window()
+    positions = {day: index for index, day in enumerate(inp.term.days)}
 
     violations = 0
     for section in inp.sections:
@@ -1106,6 +1110,19 @@ def _verify(
                 faculty.is_available(day, place.start_min, place.end_min)
                 for day in place.days
             )
+        ):
+            violations += 1
+        if faculty_time_preference_hard and (
+            faculty is not None
+            and faculty.preferred_days
+            and any(day not in faculty.preferred_days for day in place.days)
+        ):
+            violations += 1
+        if time_spread_hard and any(
+            day in positions
+            and following in positions
+            and positions[following] == positions[day] + 1
+            for day, following in itertools.pairwise(place.days)
         ):
             violations += 1
 
@@ -1374,6 +1391,22 @@ def _family_participants(inp: SolveInput, family: str) -> set[str]:
             for section_id in student.section_ids
             if section_id in known
             and len({s for s in student.section_ids if s in known}) > 1
+        }
+    if family == FACULTY_TIME_PREFERENCE:
+        return {
+            section.section_id
+            for section in sections
+            if any(
+                member.preferred_days
+                for member in inp.faculty
+                if member.faculty_id in inp.qualified_for(section)
+            )
+        }
+    if family == TIME_SPREAD:
+        return {
+            section.section_id
+            for section in sections
+            if section.meetings_per_week > 1 and len(inp.term.days) > 1
         }
     if family == DRIFT_RULES:
         references = inp.drift_reference or {}

@@ -404,6 +404,64 @@ def test_contact_hour_limit_flipped_hard_forbids_overload(
     assert "contact_hours" in out.job["diagnostic"]["conflicting_constraints"]
 
 
+def project_courses(
+    client, registrar, snapshot: dict, setup: dict, section_capacity: dict[str, int] | None = None
+) -> tuple[dict[str, dict], dict]:
+    """Create one projection version; its courses by id and its assumptions."""
+    body: dict = {
+        "snapshot_id": snapshot["snapshot_id"],
+        "setup_version_id": setup["setup_version_id"],
+    }
+    if section_capacity:
+        body["section_capacity"] = section_capacity
+    resp = client.post(
+        f"/api/terms/{SOLVE_TERM_ID}/projections", json=body, headers=registrar.headers
+    )
+    assert resp.status_code == 201, resp.text
+    payload = resp.json()
+    return {course["course_id"]: course for course in payload["courses"]}, payload["assumptions"]
+
+
+def test_section_ceiling_config_governs_the_projection(client, registrar, snapshot, setup):
+    """The `section_ceiling` constraint's kind/enabled governs the projected ceiling.
+
+    Each course needs 2 sections (5 eligible students at 3 seats a section) but
+    only 1 qualified instructor: the default hard ceiling caps it at 1 section
+    and leaves 2 students unmet. Disabling or softening the constraint raises
+    the projection to what demand needs - and soft prices the excess instead.
+    """
+    capacity = {"CS101": 3, "MATH101": 3}
+
+    hard_courses, hard_assumptions = project_courses(
+        client, registrar, snapshot, setup, capacity
+    )
+    assert hard_courses["CS101"]["sections"] == 1
+    assert hard_courses["CS101"]["instructor_cap_applied"] is True
+    assert sum(hard_courses["CS101"]["unmet_by_tier"].values()) == 2
+    assert hard_assumptions["section_ceiling_constraint"]["mode"] == "hard"
+    assert hard_assumptions["section_ceiling"]["CS101"]["blocked_sections"] == 1
+
+    publish(client, disable(get_config(client), "section_ceiling"))
+    off_courses, off_assumptions = project_courses(
+        client, registrar, snapshot, setup, capacity
+    )
+    assert off_courses["CS101"]["sections"] == 2
+    assert off_courses["CS101"]["instructor_cap_applied"] is False
+    assert sum(off_courses["CS101"]["unmet_by_tier"].values()) == 0
+    assert off_assumptions["section_ceiling_constraint"]["mode"] == "off"
+    assert off_assumptions["section_ceiling"]["CS101"]["penalty"] == 0.0
+
+    publish(client, edit(get_config(client), "section_ceiling", kind="soft", enabled=True))
+    soft_courses, soft_assumptions = project_courses(
+        client, registrar, snapshot, setup, capacity
+    )
+    assert soft_courses["CS101"]["sections"] == 2
+    assert sum(soft_courses["CS101"]["unmet_by_tier"].values()) == 0
+    assert soft_assumptions["section_ceiling_constraint"]["mode"] == "soft"
+    assert soft_assumptions["section_ceiling"]["CS101"]["excess_sections"] == 1
+    assert soft_assumptions["section_ceiling"]["CS101"]["penalty"] > 0.0
+
+
 def test_constraint_config_lists_the_frozen_taxonomy(client, registrar):
     resp = client.get("/api/config/constraints", headers=registrar.headers)
     assert resp.status_code == 200, resp.text

@@ -10,6 +10,13 @@ Section math (PRD §7.3), per course:
     unmet    = demand that `sections * section_capacity` seats cannot serve,
                allocated tier by tier, highest priority first.
 
+The instructor cap is the `section_ceiling` constraint, and it is configuration:
+the projection reads the published constraint definition. Hard (the default)
+caps projected sections exactly as above; soft tolls every section above the
+cap at the configured weight (sections then follow demand); disabled (or `off`)
+does not apply the ceiling at all. `assumptions["section_ceiling"]` records,
+per course, what the configured ceiling did.
+
 Overrides never edit a version in place: each one appends a new
 `ProjectionVersion` referencing the previous one, and is audited.
 
@@ -35,6 +42,7 @@ from sqlalchemy.orm import Session
 
 from campus_sat.audit.history import record_section_event
 from campus_sat.audit.ledger import append_audit
+from campus_sat.config.constraint_config import ConstraintConfig, default_constraints
 from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot
 from campus_sat.ib.contracts import (
     CourseOfferingDTO,
@@ -57,6 +65,35 @@ from campus_sat.timeutil import iso_utc
 #: Phase 1 has no published section-capacity configuration yet (Task 10 adds
 #: it), so this is the documented default the request can override per course.
 DEFAULT_SECTION_CAPACITY = 30
+
+#: How the configured `section_ceiling` constraint applies: enforced hard (the
+#: default), a priced soft violation, or not applied at all.
+CEILING_HARD = "hard"
+CEILING_SOFT = "soft"
+CEILING_OFF = "off"
+
+
+def _section_ceiling_policy(
+    config: ConstraintConfig | None,
+) -> tuple[str, bool, str, float]:
+    """The `(mode, enabled, kind, weight)` the `section_ceiling` constraint configures.
+
+    No pinned configuration (or one that leaves the key out) reads the frozen
+    default taxonomy's hard ceiling, so a projection with no published
+    configuration behaves exactly as Phase 1 always did.
+    """
+    definition = config.definition("section_ceiling") if config is not None else None
+    if definition is None:
+        definition = next(
+            entry for entry in default_constraints() if entry.key == "section_ceiling"
+        )
+    if not definition.enabled:
+        mode = CEILING_OFF
+    elif definition.kind == "soft":
+        mode = CEILING_SOFT
+    else:
+        mode = CEILING_HARD
+    return mode, definition.enabled, definition.kind, float(definition.weight)
 
 
 class ProjectionVersionNotFound(LookupError):
@@ -129,10 +166,11 @@ def unmet_by_tier(students_by_tier: dict[Tier, int], seats: int) -> dict[Tier, i
 def qualified_faculty_counts(setup: SetupVersion) -> dict[str, int]:
     """Sections a course can staff: how many faculty are qualified to teach it.
 
-    The instructor cap is a hard ceiling (PRD §7.3): never project a section no
-    qualified instructor can take. Phase 1 bounds it by the qualified faculty
-    count from the pinned setup master data; contact-hour weighing arrives with
-    the configurable constraint set.
+    The instructor cap is the configurable `section_ceiling` constraint (PRD
+    §7.3): hard, never project a section no qualified instructor can take;
+    soft, price the sections above the cap; disabled, do not cap at all. Phase
+    1 bounds it by the qualified faculty count from the pinned setup master
+    data; contact-hour weighing arrives with the configurable constraint set.
     """
     counts: dict[str, int] = defaultdict(int)
     for entry in setup.payload.get("faculty") or []:
@@ -178,6 +216,7 @@ def project(
     setup: SetupVersion,
     instructor_capacity: dict[str, int] | None = None,
     section_capacity: dict[str, int] | None = None,
+    config: ConstraintConfig | None = None,
 ) -> ProjectionResult:
     """Project sections per course offered in `snapshot`, under `setup`'s rules.
 
@@ -187,9 +226,17 @@ def project(
     recorded in the assumptions payload, and every gate that could not be
     evaluated at all (absent course level/prerequisites, absent unit-cap band)
     is disclosed in `gates_skipped`, per course.
+
+    `config` is the published constraint configuration the projection reads:
+    the `section_ceiling` constraint's kind, enabled flag, weight and parameters
+    govern the instructor-cap ceiling (`None` reads the frozen default taxonomy,
+    whose hard ceiling is exactly the Phase 1 behaviour).
     """
     instructor_capacity = dict(instructor_capacity or {})
     section_capacity = dict(section_capacity or {})
+    ceiling_mode, ceiling_enabled, ceiling_kind, ceiling_weight = _section_ceiling_policy(
+        config
+    )
 
     students = [StudentDTO.model_validate(row) for row in _snapshot_rows(snapshot, "students")]
     offerings = [
@@ -208,6 +255,7 @@ def project(
     eligibility: dict[str, dict] = {}
     instructor_assumptions: dict[str, dict] = {}
     section_assumptions: dict[str, dict] = {}
+    ceiling_assumptions: dict[str, dict] = {}
 
     for course in offerings:
         students_by_tier: dict[Tier, int] = {}
@@ -234,12 +282,43 @@ def project(
         )
         demand = tier_weighted_demand(students_by_tier)
         needed = required_sections(demand, seats_per_section)
-        sections = min(needed, instructor_cap)
+        excess = max(needed - instructor_cap, 0)
+        if ceiling_mode == CEILING_HARD:
+            # The configured ceiling is enforced: never project a section no
+            # qualified instructor can take (PRD §7.3).
+            sections = min(needed, instructor_cap)
+            blocked = excess
+            penalty = 0.0
+        elif ceiling_mode == CEILING_SOFT:
+            # Configured soft: the ceiling is a priced violation, so demand is
+            # projected in full and every section above the cap is tolled.
+            sections = needed
+            blocked = 0
+            penalty = ceiling_weight * excess
+        else:
+            # Disabled: no instructor-cap ceiling applies at all.
+            sections = needed
+            blocked = 0
+            penalty = 0.0
         unmet = unmet_by_tier(students_by_tier, sections * seats_per_section)
 
+        ceiling_entry = {
+            "mode": ceiling_mode,
+            "kind": ceiling_kind,
+            "enabled": ceiling_enabled,
+            "weight": ceiling_weight,
+            "cap": instructor_cap,
+            "cap_source": instructor_assumption["source"],
+            "sections_needed": needed,
+            "sections_projected": sections,
+            "excess_sections": excess,
+            "blocked_sections": blocked,
+            "penalty": penalty,
+        }
         assumptions_entry = {
             "section_capacity": section_assumption,
             "instructor_capacity": instructor_assumption,
+            "section_ceiling": ceiling_entry,
             "tier_weighted_demand": demand,
             "eligible": sum(students_by_tier.values()),
             "rejected": rejected,
@@ -259,6 +338,7 @@ def project(
         )
         instructor_assumptions[course.course_id] = instructor_assumption
         section_assumptions[course.course_id] = section_assumption
+        ceiling_assumptions[course.course_id] = ceiling_entry
         eligibility[course.course_id] = {
             "eligible": assumptions_entry["eligible"],
             "rejected": rejected,
@@ -272,6 +352,17 @@ def project(
             "setup_version_id": setup_version_id,
             "source_gaps": list(snapshot.source_gaps or []),
             "section_capacity_default": DEFAULT_SECTION_CAPACITY,
+            "constraint_config_version_id": (
+                config.version_id if config is not None else None
+            ),
+            "section_ceiling_constraint": {
+                "key": "section_ceiling",
+                "kind": ceiling_kind,
+                "enabled": ceiling_enabled,
+                "weight": ceiling_weight,
+                "mode": ceiling_mode,
+            },
+            "section_ceiling": ceiling_assumptions,
             "instructor_capacity": instructor_assumptions,
             "section_capacity": section_assumptions,
             "eligibility": eligibility,
