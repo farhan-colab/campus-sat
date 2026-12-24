@@ -34,6 +34,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly detail: string,
+    /** The raw JSON the API refused with (validation reasons live here). */
+    readonly body?: unknown,
   ) {
     super(`${status}: ${detail}`);
     this.name = "ApiError";
@@ -53,9 +55,39 @@ async function request<T>(path: string, actorId: string, init: RequestInit = {})
   });
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({ detail: resp.statusText }));
-    throw new ApiError(resp.status, body.detail ?? resp.statusText);
+    const detail =
+      typeof body.detail === "string"
+        ? body.detail
+        : body.detail !== undefined
+          ? JSON.stringify(body.detail)
+          : resp.statusText;
+    throw new ApiError(resp.status, detail, body);
   }
   return (await resp.json()) as T;
+}
+
+/** One reason the API refused a payload, tied to the field it names. */
+export interface ValidationIssue {
+  path: string;
+  reason: string;
+}
+
+/**
+ * Every validation reason an API refusal carries (`422 {"errors": [...]}` or
+ * FastAPI's pydantic `detail` list), or one line naming the failure.
+ */
+export function validationIssues(error: unknown): ValidationIssue[] {
+  if (error instanceof ApiError) {
+    const body = error.body as { errors?: ValidationIssue[]; detail?: unknown } | undefined;
+    if (body && Array.isArray(body.errors)) return body.errors;
+    if (body && Array.isArray(body.detail)) {
+      return body.detail.map((entry: Record<string, unknown>) => {
+        const loc = Array.isArray(entry.loc) ? entry.loc.map(String).join(".") : "";
+        return { path: loc, reason: `${loc ? `${loc}: ` : ""}${String(entry.msg ?? entry)}` };
+      });
+    }
+  }
+  return [{ path: "", reason: errorMessage(error) }];
 }
 
 /** The message a screen should show for a failed call. */
@@ -399,7 +431,7 @@ export interface ScheduleOption {
   diagnostic: Diagnostic | null;
 }
 
-/** The Phase 1 built-in weight profiles (ids the options route accepts). */
+/** The Phase 1 built-in weight profiles: the defaults shown until the configured set loads. */
 export const WEIGHT_PROFILES: { id: string; name: string }[] = [
   { id: "least-disruption", name: "Least Student Disruption" },
   { id: "faculty-friendly", name: "Faculty-Friendly" },
@@ -583,4 +615,205 @@ export function sectionHistory(sectionRef: string, actorId: string): Promise<Aud
     `/sections/${encodeURIComponent(termId)}/${encodeURIComponent(courseId)}/${encodeURIComponent(section)}/history`,
     actorId,
   );
+}
+
+// --- one-time setup master data -----------------------------------------------------
+
+export interface AvailabilityBlock {
+  day: string;
+  start_min: number;
+  end_min: number;
+}
+
+export interface FacultySetup {
+  id: string;
+  courses: string[];
+  contact_hour_limit: number;
+  preferred_days?: string[];
+  unavailable?: AvailabilityBlock[];
+}
+
+export interface UnitCapBand {
+  min_cgpa: number;
+  max_units: number;
+}
+
+export interface SetupPartitions {
+  building_campuses: Record<string, string[]>;
+  building_programs: Record<string, string[]>;
+  room_course_types: Record<string, string[]>;
+}
+
+export interface SetupDraft {
+  partitions: SetupPartitions;
+  /** program id -> level (as a string key) -> course ids. */
+  study_plans: Record<string, Record<string, string[]>>;
+  faculty: FacultySetup[];
+  unit_caps: UnitCapBand[];
+}
+
+export interface SetupVersionView {
+  setup_version_id: string;
+  version: number;
+  snapshot_id: string | null;
+  published_at: string;
+  published_by: string;
+  setup: SetupDraft;
+}
+
+export interface SetupPublishResult {
+  setup_version_id: string;
+  published_at: string;
+  published_by: string;
+}
+
+export interface RejectedRow {
+  /** File line number of the CSV row that did not load. */
+  row: number;
+  reason: string;
+}
+
+export interface ImportResult {
+  loaded: number;
+  rejected: RejectedRow[];
+}
+
+/** The stored setup draft; with none stored the API prefills an empty one from IB. */
+export function getSetupDraft(actorId: string, termId?: string): Promise<SetupDraft> {
+  return request<SetupDraft>(`/setup/draft${query({ term_id: termId })}`, actorId);
+}
+
+/** Validate and store the whole setup draft; an invalid draft stores nothing (422). */
+export function putSetupDraft(
+  actorId: string,
+  draft: SetupDraft,
+  params: { term_id?: string; snapshot_id?: string } = {},
+): Promise<SetupDraft> {
+  return request<SetupDraft>(`/setup/draft${query(params)}`, actorId, {
+    method: "PUT",
+    body: JSON.stringify(draft),
+  });
+}
+
+/** Freeze the stored draft into a new immutable setup version. */
+export function publishSetup(
+  actorId: string,
+  params: { term_id?: string; snapshot_id?: string } = {},
+): Promise<SetupPublishResult> {
+  return request<SetupPublishResult>(`/setup/publish${query(params)}`, actorId, {
+    method: "POST",
+  });
+}
+
+/** One published setup version, exactly as it was frozen. */
+export function getSetupVersion(setupVersionId: string, actorId: string): Promise<SetupVersionView> {
+  return request<SetupVersionView>(
+    `/setup/versions/${encodeURIComponent(setupVersionId)}`,
+    actorId,
+  );
+}
+
+/**
+ * Bulk import CSV setup rows (`room,course_type`), reporting every rejected row
+ * by file line number with its reason. Multipart, so no JSON content type.
+ */
+export async function importSetupCsv(
+  actorId: string,
+  csvText: string,
+  params: { term_id?: string; snapshot_id?: string } = {},
+): Promise<ImportResult> {
+  const form = new FormData();
+  form.append("csv", new Blob([csvText], { type: "text/csv" }), "setup.csv");
+  const resp = await fetch(`${BASE_URL}/setup/import${query(params)}`, {
+    method: "POST",
+    headers: { "X-Actor-Id": actorId },
+    body: form,
+  });
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => ({ detail: resp.statusText }));
+    throw new ApiError(resp.status, body.detail ?? resp.statusText, body);
+  }
+  return (await resp.json()) as ImportResult;
+}
+
+// --- institute configuration: constraints and weight profiles ------------------------
+
+export type ConstraintKind = "hard" | "soft";
+
+export interface ConstraintDef {
+  key: string;
+  statement: string;
+  kind: ConstraintKind;
+  weight: number;
+  enabled: boolean;
+  parameters: Record<string, unknown>;
+  /** ISO date the constraint takes effect from. */
+  effective_from: string;
+}
+
+export interface ConstraintConfigVersionView {
+  version_id: string;
+  version: number;
+  effective_from: string;
+  published_at: string;
+  published_by: string;
+  constraints: ConstraintDef[];
+}
+
+export interface ConstraintConfigView {
+  /** The draft being edited (starts from the current published or the default set). */
+  constraints: ConstraintDef[];
+  current: ConstraintConfigVersionView | null;
+  versions: ConstraintConfigVersionView[];
+}
+
+export function getConstraintConfig(actorId: string): Promise<ConstraintConfigView> {
+  return request<ConstraintConfigView>("/config/constraints", actorId);
+}
+
+/** Validate and store the whole constraint draft; an invalid draft stores nothing (422). */
+export function putConstraintConfig(
+  actorId: string,
+  constraints: ConstraintDef[],
+): Promise<ConstraintConfigView> {
+  return request<ConstraintConfigView>("/config/constraints", actorId, {
+    method: "PUT",
+    body: JSON.stringify({ constraints }),
+  });
+}
+
+/** Freeze the stored draft into a new immutable, effective-dated constraint version. */
+export function publishConstraintConfig(actorId: string): Promise<ConstraintConfigVersionView> {
+  return request<ConstraintConfigVersionView>("/config/constraints/publish", actorId, {
+    method: "POST",
+  });
+}
+
+export interface WeightProfile {
+  id: string;
+  name: string;
+  weights: Record<string, number>;
+}
+
+export interface WeightProfilesView {
+  /** null until a set has been saved: the Phase 1 built-ins are in force. */
+  version: number | null;
+  updated_at: string | null;
+  updated_by: string | null;
+  profiles: WeightProfile[];
+}
+
+export function getWeightProfiles(actorId: string): Promise<WeightProfilesView> {
+  return request<WeightProfilesView>("/config/weight-profiles", actorId);
+}
+
+/** Validate and save the whole weight-profile set as a new immutable version. */
+export function putWeightProfiles(
+  actorId: string,
+  profiles: WeightProfile[],
+): Promise<WeightProfilesView> {
+  return request<WeightProfilesView>("/config/weight-profiles", actorId, {
+    method: "PUT",
+    body: JSON.stringify({ profiles }),
+  });
 }

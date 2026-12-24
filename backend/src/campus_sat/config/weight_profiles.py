@@ -1,4 +1,4 @@
-"""Named weight profiles: the Phase 1 built-ins the options comparison runs.
+"""Named weight profiles: the institute's editable soft-objective weight sets.
 
 Each profile is a separate solver pass over the same snapshot (PRD §9.5), so
 the Registrar compares what the term looks like under different institute
@@ -14,16 +14,29 @@ preferences. A profile carries two kinds of configuration:
   overloading an instructor, and says so in place - the comparison of the other
   profiles is not blocked.
 
-Profiles are configuration data (PRD P3); Task 10 moves them into the versioned,
-effective-dated institute configuration edited through
-`GET/PUT /api/config/weight-profiles`.
+The Phase 1 built-in profiles below are the **initial/default set**: every save
+through `PUT /api/config/weight-profiles` replaces the set as a new immutable
+`WeightProfileVersionRow` (audited `WEIGHT_PROFILES_UPDATED`), and the options
+comparison resolves its profile ids from the latest saved version, falling back
+to the built-ins when none was saved yet.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import JSON, DateTime, String, Uuid, select
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from campus_sat.audit.ledger import append_audit
+from campus_sat.config.constraint_config import ValidationIssue
+from campus_sat.db.models import Base, utcnow
+from campus_sat.rbac.capabilities import Actor
 from campus_sat.solver.models import ObjectiveWeights
+from campus_sat.timeutil import iso_utc
 
 #: The soft-objective weight keys a profile may set, mapped to the kernel's
 #: `ObjectiveWeights` fields. They are integer-valued because the CP-SAT
@@ -47,7 +60,7 @@ class UnknownWeightProfile(LookupError):
 class WeightProfile(BaseModel):
     """One named weight profile: an id, a display name and its weights."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     id: str
     name: str
@@ -105,13 +118,19 @@ BUILT_IN_PROFILES: dict[str, WeightProfile] = {
 DEFAULT_PROFILE_IDS: tuple[str, ...] = ("least-disruption", "faculty-friendly")
 
 
-def get_weight_profile(profile_id: str) -> WeightProfile:
-    """The built-in profile with that id; `UnknownWeightProfile` when there is none."""
-    profile = BUILT_IN_PROFILES.get(profile_id)
+def get_weight_profile(
+    profile_id: str, profiles: Mapping[str, WeightProfile] | None = None
+) -> WeightProfile:
+    """The profile with that id from `profiles` (default: the built-ins).
+
+    Raises `UnknownWeightProfile` when no profile has that id.
+    """
+    available = BUILT_IN_PROFILES if profiles is None else profiles
+    profile = available.get(profile_id)
     if profile is None:
-        known = ", ".join(sorted(BUILT_IN_PROFILES))
+        known = ", ".join(sorted(available))
         raise UnknownWeightProfile(
-            f"unknown weight profile {profile_id!r} (built-in profiles: {known})"
+            f"unknown weight profile {profile_id!r} (configured profiles: {known})"
         )
     return profile
 
@@ -152,3 +171,195 @@ def allows_overload(profile: WeightProfile) -> bool:
     this profile.
     """
     return bool(_whole_number(profile, OVERLOAD_ALLOWED_KEY, profile.weight(OVERLOAD_ALLOWED_KEY, 1)))
+
+
+# --- validation ---------------------------------------------------------------------
+
+
+class WeightProfileRejected(ValueError):
+    """The weight-profile set failed validation; `errors` says why."""
+
+    def __init__(self, errors: list[ValidationIssue]) -> None:
+        self.errors = errors
+        super().__init__("; ".join(error.reason for error in errors))
+
+
+def validate_weight_profiles(profiles: Sequence[WeightProfile]) -> list[ValidationIssue]:
+    """Every reason `profiles` is not a valid weight-profile set. Empty = valid."""
+    issues: list[ValidationIssue] = []
+    if not profiles:
+        issues.append(
+            ValidationIssue(
+                path="profiles", reason="at least one weight profile is required"
+            )
+        )
+    seen: set[str] = set()
+    for profile in profiles:
+        path = f"profiles.{profile.id}"
+        if not profile.id.strip():
+            issues.append(ValidationIssue(path=path, reason="a weight profile id is required"))
+            continue
+        if profile.id in seen:
+            issues.append(
+                ValidationIssue(
+                    path=path, reason=f"weight profile {profile.id!r} is defined twice"
+                )
+            )
+            continue
+        seen.add(profile.id)
+        if not profile.name.strip():
+            issues.append(
+                ValidationIssue(
+                    path=path, reason=f"weight profile {profile.id!r} has no display name"
+                )
+            )
+        for key, value in profile.weights.items():
+            if key not in OBJECTIVE_WEIGHT_KEYS and key != OVERLOAD_ALLOWED_KEY:
+                issues.append(
+                    ValidationIssue(
+                        path=f"{path}.{key}",
+                        reason=f"weight profile {profile.id!r} sets unknown weight {key!r}",
+                    )
+                )
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                issues.append(
+                    ValidationIssue(
+                        path=f"{path}.{key}",
+                        reason=f"weight profile {profile.id!r}: {key} must be a number",
+                    )
+                )
+                continue
+            if value < 0:
+                issues.append(
+                    ValidationIssue(
+                        path=f"{path}.{key}",
+                        reason=f"weight profile {profile.id!r}: {key} must not be negative",
+                    )
+                )
+                continue
+            if int(value) != value:
+                issues.append(
+                    ValidationIssue(
+                        path=f"{path}.{key}",
+                        reason=(
+                            f"weight profile {profile.id!r}: {key} must be a whole number, "
+                            f"got {value!r}"
+                        ),
+                    )
+                )
+            elif key == OVERLOAD_ALLOWED_KEY and int(value) not in (0, 1):
+                issues.append(
+                    ValidationIssue(
+                        path=f"{path}.{key}",
+                        reason=(
+                            f"weight profile {profile.id!r}: overload_allowed must be 0 or 1"
+                        ),
+                    )
+                )
+    return issues
+
+
+# --- persistence: immutable versions --------------------------------------------------
+
+
+class WeightProfileVersionRow(Base):
+    """A saved weight-profile set: immutable once written, only inserted.
+
+    The Phase 1 built-ins are the default whenever no row exists; each save
+    appends a new version so the options comparison always reads one frozen set.
+    """
+
+    __tablename__ = "weight_profile_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    version: Mapped[int] = mapped_column(unique=True, nullable=False, index=True)
+    profiles: Mapped[list] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_by: Mapped[str] = mapped_column(String(128), nullable=False)
+
+
+class WeightProfilesView(BaseModel):
+    """The weight-profile editor's view: the current set, its version and author."""
+
+    model_config = ConfigDict(frozen=True)
+
+    version: int | None = None
+    updated_at: str | None = None
+    updated_by: str | None = None
+    profiles: list[WeightProfile]
+
+
+def _dump(profiles: Sequence[WeightProfile]) -> list[dict]:
+    return [profile.model_dump(mode="json") for profile in profiles]
+
+
+def _load(rows: Sequence[dict]) -> list[WeightProfile]:
+    return [WeightProfile.model_validate(row) for row in rows]
+
+
+def current_weight_profile_version(session: Session) -> WeightProfileVersionRow | None:
+    return session.scalar(
+        select(WeightProfileVersionRow)
+        .order_by(WeightProfileVersionRow.version.desc())
+        .limit(1)
+    )
+
+
+def current_weight_profiles(session: Session) -> dict[str, WeightProfile]:
+    """The effective profile set keyed by id: the latest save, else the built-ins."""
+    row = current_weight_profile_version(session)
+    if row is None:
+        return dict(BUILT_IN_PROFILES)
+    return {profile.id: profile for profile in _load(row.profiles)}
+
+
+def current_weight_profiles_view(session: Session) -> WeightProfilesView:
+    row = current_weight_profile_version(session)
+    if row is None:
+        return WeightProfilesView(profiles=list(BUILT_IN_PROFILES.values()))
+    return WeightProfilesView(
+        version=row.version,
+        updated_at=iso_utc(row.updated_at),
+        updated_by=row.updated_by,
+        profiles=_load(row.profiles),
+    )
+
+
+def save_weight_profiles(
+    session: Session, profiles: Sequence[WeightProfile], actor: Actor
+) -> WeightProfilesView:
+    """Validate and store the set as a new immutable version; audit the before/after."""
+    stored = list(profiles)
+    issues = validate_weight_profiles(stored)
+    if issues:
+        raise WeightProfileRejected(issues)
+
+    before = current_weight_profiles_view(session)
+    latest = current_weight_profile_version(session)
+    row = WeightProfileVersionRow(
+        id=uuid.uuid4(),
+        version=(latest.version + 1) if latest else 1,
+        profiles=_dump(stored),
+        updated_by=actor.actor_id,
+    )
+    session.add(row)
+    session.flush()
+    append_audit(
+        session,
+        actor=actor,
+        action="WEIGHT_PROFILES_UPDATED",
+        entity="weight_profile_config",
+        entity_id=str(row.id),
+        before={"version": before.version, "profiles": _dump(before.profiles)},
+        after={"version": row.version, "profiles": _dump(stored)},
+    )
+    session.commit()
+    return WeightProfilesView(
+        version=row.version,
+        updated_at=iso_utc(row.updated_at),
+        updated_by=row.updated_by,
+        profiles=stored,
+    )

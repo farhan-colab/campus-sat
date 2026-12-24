@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
   compareOptions,
   createTermSnapshot,
   errorMessage,
   getProposal,
+  getWeightProfiles,
   reoptimiseTerm,
   WEIGHT_PROFILES,
   type ProposalView,
@@ -50,6 +51,7 @@ function parseReferences(text: string): string[] {
 export function ScheduleOptions({ actorId }: { actorId: string }) {
   const [termId, setTermId] = useState("");
   const [dayChangeText, setDayChangeText] = useState("");
+  const [profileList, setProfileList] = useState<{ id: string; name: string }[]>(WEIGHT_PROFILES);
   const [profiles, setProfiles] = useState<string[]>(
     WEIGHT_PROFILES.slice(0, 2).map((profile) => profile.id),
   );
@@ -59,6 +61,29 @@ export function ScheduleOptions({ actorId }: { actorId: string }) {
   const [options, setOptions] = useState<ScheduleOption[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // The configured weight-profile set (Institute configuration), not a UI constant.
+  useEffect(() => {
+    let cancelled = false;
+    void getWeightProfiles(actorId)
+      .then((view) => {
+        if (cancelled) return;
+        const configured = view.profiles.map((profile) => ({
+          id: profile.id,
+          name: profile.name,
+        }));
+        if (configured.length === 0) return;
+        setProfileList(configured);
+        setProfiles((current) => {
+          const kept = current.filter((id) => configured.some((profile) => profile.id === id));
+          return kept.length > 0 ? kept : configured.slice(0, 2).map((profile) => profile.id);
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [actorId]);
 
   async function run(task: () => Promise<void>) {
     setBusy(true);
@@ -113,7 +138,7 @@ export function ScheduleOptions({ actorId }: { actorId: string }) {
   }
 
   const profileName = (profileId: string) =>
-    WEIGHT_PROFILES.find((profile) => profile.id === profileId)?.name ?? profileId;
+    profileList.find((profile) => profile.id === profileId)?.name ?? profileId;
 
   return (
     <div className="space-y-4">
@@ -245,7 +270,7 @@ export function ScheduleOptions({ actorId }: { actorId: string }) {
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center gap-4">
-            {WEIGHT_PROFILES.map((profile) => (
+            {profileList.map((profile) => (
               <label key={profile.id} className="flex items-center gap-2 text-sm">
                 <input
                   type="checkbox"

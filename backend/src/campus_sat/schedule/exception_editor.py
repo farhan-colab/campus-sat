@@ -42,6 +42,11 @@ from sqlalchemy import JSON, DateTime, String, Uuid, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from campus_sat.audit.ledger import append_audit
+from campus_sat.config.constraint_config import (
+    ConstraintConfig,
+    current_constraint_config,
+    replace_parameter,
+)
 from campus_sat.db.models import Base, utcnow
 from campus_sat.export.service import create_proposal
 from campus_sat.ib.contracts import SectionKey, SectionWriteDTO
@@ -277,7 +282,9 @@ def apply_exception_edit(
 
     reference_placements = reference_schedule(reference_assignment.sections).placements
     edited_placements = reference_schedule(edited.sections).placements
-    output, local_input = _local_re_solve(inputs, edited_placements)
+    output, local_input = _local_re_solve(
+        inputs, edited_placements, current_constraint_config(session)
+    )
     diagnostic = _real_diagnostic(output.diagnostic, inputs)
     metrics = _real_metrics(output.metrics, inputs)
 
@@ -503,7 +510,9 @@ def _validate_against_inputs(solve_input: SolveInput, changes: Sequence[_Change]
 
 
 def _local_re_solve(
-    inputs: ReoptimisationInputs, placements: Mapping[str, Placement]
+    inputs: ReoptimisationInputs,
+    placements: Mapping[str, Placement],
+    config: ConstraintConfig | None = None,
 ) -> tuple[SolveOutput, SolveInput]:
     """Re-solve the edited schedule with every placement fixed (the local check).
 
@@ -570,7 +579,19 @@ def _local_re_solve(
             "drift_window_minutes": 0,
         }
     )
-    return solve(local_input), local_input
+    # The current institute configuration applies to the local re-solve too, with
+    # its drift window pinned to 0 so the edited start time is fixed.
+    local_config = (
+        replace_parameter(config, "drift", "same_day_window_minutes", 0)
+        if config is not None
+        else None
+    )
+    output = (
+        solve(local_input, local_config)
+        if local_config is not None
+        else solve(local_input)
+    )
+    return output, local_input
 
 
 def _fixed_slots(

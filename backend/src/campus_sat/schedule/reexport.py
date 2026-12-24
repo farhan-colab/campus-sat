@@ -23,9 +23,12 @@
    is an explicit exception the kernel resolves or reports, never a clash
    accepted as valid.
 5. **Drift rules** (PRD §4): room and faculty change freely; a start time moves
-   at most `SolveInput.drift_window_minutes` (60 minutes by default) inside the
-   same day; a day pattern changes only for the sections the Registrar listed in
-   `allow_day_changes_for`.
+   at most the configured same-day drift window (`drift.same_day_window_minutes`
+   in the constraint configuration, 60 minutes by default) inside the same day;
+   a day pattern changes only for the sections the Registrar listed in
+   `allow_day_changes_for`. The constraint configuration the term is
+   re-optimised under is read once (`ReoptimisationInputs.constraint_config`)
+   and passed to the kernel exactly as a solve job pins it.
 6. **The result** is an *unapproved* proposal: `PROPOSED` for the Registrar's
    approval, or `NEEDS_REGISTRAR_DECISION` when an override clash is left
    unresolved. An unsolvable term yields no proposal at all: it is audited and
@@ -58,6 +61,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from campus_sat.audit.ledger import append_audit
+from campus_sat.config.constraint_config import ConstraintConfig, current_constraint_config
 from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot
 from campus_sat.export.service import create_proposal
 from campus_sat.ib.adapter import IBAdapter
@@ -381,6 +385,8 @@ class ReoptimisationInputs:
     room_buildings: dict[str, str]
     #: The pinned projection's unmet demand, per course and tier.
     unmet_demand: list[UnmetDemand]
+    #: The current published constraint configuration this pass reads (None: defaults).
+    constraint_config: ConstraintConfig | None = None
 
 
 def _inputs_for(
@@ -394,8 +400,9 @@ def _inputs_for(
 ) -> ReoptimisationInputs:
     """The kernel input for `sections`, solved against `snapshot` and the pinned rules."""
     setup, projection = _pinned_rules(session, term_id, base)
+    config = current_constraint_config(session)
     reference = reference_schedule(sections)
-    template = build_solve_input(snapshot, projection, setup)
+    template = build_solve_input(snapshot, projection, setup, config=config)
     overrides, students = _enrolment_inputs(snapshot, reference)
     exempt = _exempt_section_ids(allow_day_changes_for, reference.keys)
     solve_input = SolveInput(
@@ -409,8 +416,8 @@ def _inputs_for(
         enrolled_students=students,
         drift_reference=reference.placements,
         allow_day_changes_for=exempt,
-        # The kernel default window (+/-60 minutes inside the same day, PRD §4)
-        # stands until the constraint configuration is configurable.
+        # The configured drift window is read by the kernel from `config`; this
+        # input default is the Phase 1 window a config-less solve keeps.
     )
     return ReoptimisationInputs(
         term_id=term_id,
@@ -424,6 +431,7 @@ def _inputs_for(
         overrides=overrides,
         room_buildings=room_buildings(snapshot),
         unmet_demand=projection_unmet_demand(projection.payload),
+        constraint_config=config,
     )
 
 
@@ -523,8 +531,9 @@ def reoptimise(
     snapshot = inputs.snapshot
     reference = inputs.reference
     exempt = inputs.solve_input.allow_day_changes_for
+    config = inputs.constraint_config
 
-    output = solve(inputs.solve_input)
+    output = solve(inputs.solve_input, config) if config is not None else solve(inputs.solve_input)
     if output.status != "FEASIBLE" or output.assignment is None:
         _audit_infeasible(session, actor, term_id, snapshot, output)
         raise ReoptimisationInfeasible(diagnostic_detail(output))
@@ -566,6 +575,9 @@ def reoptimise(
             "base_version_id": str(base.id) if base is not None else None,
             "snapshot_id": str(snapshot.id),
             "allow_day_changes_for": list(exempt),
+            "constraint_config_version_id": (
+                config.version_id if config is not None else None
+            ),
             "drift": drift.model_dump(mode="json") if drift is not None else None,
             "resolved_exceptions": len(resolved),
             "unresolved_exceptions": len(unresolved),

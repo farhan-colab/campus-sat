@@ -3,8 +3,10 @@ import { useState } from "react";
 import { ApprovalExport } from "@/screens/ApprovalExport";
 import { AuditLedger } from "@/screens/AuditLedger";
 import { ExceptionEditor } from "@/screens/ExceptionEditor";
+import { InstituteConfig } from "@/screens/InstituteConfig";
 import { ProjectionReview } from "@/screens/ProjectionReview";
 import { ScheduleOptions } from "@/screens/ScheduleOptions";
+import { Setup } from "@/screens/Setup";
 import { Snapshots } from "@/screens/Snapshots";
 import { SolveJobs } from "@/screens/SolveJobs";
 import { Input } from "@/components/ui/input";
@@ -12,11 +14,19 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 /**
  * The Phase 1 workflow screens, in the order a term moves through them.
- * Snapshots prepare the term; projection, solving, re-optimisation and options
- * produce proposals; the exception editor hand-edits one; approval, export and
- * rollback decide and apply; the audit ledger reads what happened.
+ * Setup publishes the one-time master data; institute configuration publishes
+ * the constraint taxonomy and weight profiles every solve reads; snapshots
+ * prepare the term; projection, solving, re-optimisation and options produce
+ * proposals; the exception editor hand-edits one; approval, export and rollback
+ * decide and apply; the audit ledger reads what happened.
  */
 const SCREENS: { id: string; label: string; render: (actorId: string) => JSX.Element }[] = [
+  { id: "setup", label: "One-time setup", render: (actorId) => <Setup actorId={actorId} /> },
+  {
+    id: "config",
+    label: "Institute configuration",
+    render: (actorId) => <InstituteConfig actorId={actorId} />,
+  },
   { id: "snapshots", label: "Snapshots", render: (actorId) => <Snapshots actorId={actorId} /> },
   {
     id: "projection",

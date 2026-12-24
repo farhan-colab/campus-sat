@@ -37,10 +37,22 @@ class ValidationError(_DraftModel):
     reason: str
 
 
+class AvailabilityBlock(_DraftModel):
+    """A window a faculty member cannot teach in (a blackout on one day)."""
+
+    day: str
+    start_min: int = Field(ge=0, le=1440)
+    end_min: int = Field(ge=0, le=1440)
+
+
 class FacultySetup(_DraftModel):
     id: str
     courses: list[str] = Field(default_factory=list)
     contact_hour_limit: int = 0
+    #: Days the faculty member prefers to teach on (empty = no preference).
+    preferred_days: list[str] = Field(default_factory=list)
+    #: Declared blackouts: the solver never schedules the member inside them.
+    unavailable: list[AvailabilityBlock] = Field(default_factory=list)
 
 
 class UnitCapBand(_DraftModel):
@@ -98,6 +110,18 @@ class SetupDraft(_DraftModel):
                     "id": faculty.id,
                     "courses": list(faculty.courses),
                     "contact_hour_limit": faculty.contact_hour_limit,
+                    # Absent when empty, so a draft without preferences or
+                    # blackouts keeps the compact shape it always had.
+                    **(
+                        {"preferred_days": list(faculty.preferred_days)}
+                        if faculty.preferred_days
+                        else {}
+                    ),
+                    **(
+                        {"unavailable": [block.model_dump() for block in faculty.unavailable]}
+                        if faculty.unavailable
+                        else {}
+                    ),
                 }
                 for faculty in self.faculty
             ],
@@ -294,6 +318,39 @@ def _validate_faculty(faculty: list[FacultySetup], master: MasterData) -> list[V
                     ValidationError(
                         path=path,
                         reason=f"faculty {entry.id!r} is qualified for unknown course {course_id!r}",
+                    )
+                )
+        for day in entry.preferred_days:
+            if not day.strip():
+                errors.append(
+                    ValidationError(
+                        path=f"{path}.preferred_days",
+                        reason=f"faculty {entry.id!r} has a blank preferred teaching day",
+                    )
+                )
+        if len(set(entry.preferred_days)) != len(entry.preferred_days):
+            errors.append(
+                ValidationError(
+                    path=f"{path}.preferred_days",
+                    reason=f"faculty {entry.id!r} lists a preferred teaching day twice",
+                )
+            )
+        for block in entry.unavailable:
+            if not block.day.strip():
+                errors.append(
+                    ValidationError(
+                        path=f"{path}.unavailable",
+                        reason=f"faculty {entry.id!r} has an availability block with no day",
+                    )
+                )
+            if block.end_min <= block.start_min:
+                errors.append(
+                    ValidationError(
+                        path=f"{path}.unavailable",
+                        reason=(
+                            f"faculty {entry.id!r} has an availability block on {block.day!r} "
+                            f"whose end {block.end_min} is not after its start {block.start_min}"
+                        ),
                     )
                 )
     return errors

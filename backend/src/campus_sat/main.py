@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 from campus_sat.api.approvals import router as approvals_router
 from campus_sat.api.audit import router as audit_router
+from campus_sat.api.config import router as config_router
 from campus_sat.api.exports import router as exports_router
 from campus_sat.api.options import router as options_router
 from campus_sat.api.projection import router as projection_router
@@ -52,6 +53,7 @@ def create_app(
     app.state.actors = actors if actors is not None else ActorDirectory()
 
     app.include_router(snapshots_router)
+    app.include_router(config_router)
     app.include_router(setup_router)
     app.include_router(projection_router)
     app.include_router(solve_jobs_router)

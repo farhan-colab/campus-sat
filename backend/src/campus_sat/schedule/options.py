@@ -33,9 +33,11 @@ from sqlalchemy import JSON, DateTime, String, Uuid
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from campus_sat.audit.ledger import append_audit
+from campus_sat.config.constraint_config import ConstraintConfig
 from campus_sat.config.weight_profiles import (
     WeightProfile,
     allows_overload,
+    current_weight_profiles,
     get_weight_profile,
     objective_weights,
 )
@@ -193,12 +195,19 @@ def generate_options(
     create an unapproved proposal; infeasible ones are returned in place. Every
     option is recorded, so the one the Registrar approves can be named by id.
     """
-    profiles = [get_weight_profile(profile_id) for profile_id in dict.fromkeys(profile_ids)]
+    profiles_by_id = current_weight_profiles(session)
+    profiles = [
+        get_weight_profile(profile_id, profiles_by_id)
+        for profile_id in dict.fromkeys(profile_ids)
+    ]
     inputs = build_reoptimisation_inputs(
         session, ib, term_id, actor, allow_day_changes_for=allow_day_changes_for
     )
     options = {
-        profile.id: generate_option(session, inputs, profile, actor) for profile in profiles
+        profile.id: generate_option(
+            session, inputs, profile, actor, config=inputs.constraint_config
+        )
+        for profile in profiles
     }
     for option in options.values():
         record_option(session, option, term_id=inputs.term_id, actor=actor)
@@ -211,15 +220,24 @@ def generate_option(
     inputs: ReoptimisationInputs,
     profile: WeightProfile,
     actor: Actor,
+    *,
+    config: ConstraintConfig | None = None,
 ) -> ScheduleOption:
-    """One profile's pass over `inputs`: its option, proposal and impact report."""
+    """One profile's pass over `inputs`: its option, proposal and impact report.
+
+    The profile's numbers replace the configured soft-objective weights for this
+    one pass; the configured constraint on/off and hard/soft status still apply
+    (`config` defaults to the inputs' pinned configuration).
+    """
     solve_input = inputs.solve_input.model_copy(
         update={
             "weights": objective_weights(profile),
             "allow_overload": allows_overload(profile),
         }
     )
-    output = solve(solve_input)
+    if config is None:
+        config = inputs.constraint_config
+    output = solve(solve_input, config) if config is not None else solve(solve_input)
     if output.status == "FEASIBLE" and output.assignment is not None:
         proposed = proposed_assignment(
             inputs.term_id, inputs.snapshot.id, inputs.reference, output.assignment
@@ -298,6 +316,11 @@ def _audit_comparison(
             "snapshot_id": str(inputs.snapshot.id),
             "base_version_id": str(inputs.base.id) if inputs.base is not None else None,
             "allow_day_changes_for": list(inputs.solve_input.allow_day_changes_for),
+            "constraint_config_version_id": (
+                inputs.constraint_config.version_id
+                if inputs.constraint_config is not None
+                else None
+            ),
             "options": {
                 profile_id: {
                     "option_id": str(option.option_id),

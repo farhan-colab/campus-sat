@@ -4,6 +4,7 @@ import {
   cancelSolveJob,
   errorMessage,
   getSolveJob,
+  getWeightProfiles,
   submitSolve,
   TERMINAL_SOLVE_STATUSES,
   WEIGHT_PROFILES,
@@ -41,6 +42,7 @@ const POLL_MS = 2000;
  */
 export function SolveJobs({ actorId }: { actorId: string }) {
   const [projectionVersionId, setProjectionVersionId] = useState("");
+  const [profileList, setProfileList] = useState<{ id: string; name: string }[]>(WEIGHT_PROFILES);
   const [weightProfileId, setWeightProfileId] = useState(WEIGHT_PROFILES[0].id);
   const [jobId, setJobId] = useState("");
   const [job, setJob] = useState<SolveJobView | null>(null);
@@ -48,6 +50,27 @@ export function SolveJobs({ actorId }: { actorId: string }) {
   const [busy, setBusy] = useState(false);
   const [polling, setPolling] = useState(false);
   const timer = useRef<number | null>(null);
+
+  // The configured weight-profile set (Institute configuration), not a UI constant.
+  useEffect(() => {
+    let cancelled = false;
+    void getWeightProfiles(actorId)
+      .then((view) => {
+        if (cancelled || view.profiles.length === 0) return;
+        const configured = view.profiles.map((profile) => ({
+          id: profile.id,
+          name: profile.name,
+        }));
+        setProfileList(configured);
+        setWeightProfileId((current) =>
+          configured.some((profile) => profile.id === current) ? current : configured[0].id,
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [actorId]);
 
   useEffect(() => {
     if (!polling || !jobId.trim()) return;
@@ -140,7 +163,7 @@ export function SolveJobs({ actorId }: { actorId: string }) {
                   <SelectValue placeholder="Choose a profile" />
                 </SelectTrigger>
                 <SelectContent>
-                  {WEIGHT_PROFILES.map((profile) => (
+                  {profileList.map((profile) => (
                     <SelectItem key={profile.id} value={profile.id}>
                       {profile.name} ({profile.id})
                     </SelectItem>

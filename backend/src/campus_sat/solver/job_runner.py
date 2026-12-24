@@ -23,15 +23,21 @@ Mapping from the pinned inputs to `SolveInput` (`build_solve_input`):
 - **Rooms** come from the pinned snapshot's `rooms` dataset (never live IB,
   never a later snapshot).
 - **Faculty** rules come from the pinned setup version's `faculty` payload: the
-  Registrar publishes each member's `courses` (qualifications) and
-  `contact_hour_limit`, and a schedule must follow them. Members the setup does
-  not name, and the roster order, come from the snapshot's IB `faculty`
-  dataset (`FacultyDTO`), so a faculty member the Registrar never listed is not
-  silently dropped from the input. IB publishes no faculty availability or day
-  preferences, so those stay empty.
-- **Term grid**: IB publishes no weekly grid, so the documented Phase 1 default
-  is `DEFAULT_TEACHING_DAYS` x `DEFAULT_SLOTS_PER_DAY_MINUTES`, with no
-  holidays. (A configurable grid arrives with the constraint configuration.)
+  Registrar publishes each member's `courses` (qualifications),
+  `contact_hour_limit`, `preferred_days` and `unavailable` blackouts, and a
+  schedule must follow them. Members the setup does not name, and the roster
+  order, come from the snapshot's IB `faculty` dataset (`FacultyDTO`), so a
+  faculty member the Registrar never listed is not silently dropped from the
+  input. IB publishes no faculty availability or day preferences: those are
+  the Registrar's setup data alone.
+- **Term grid** comes from the pinned constraint configuration's `term_dates`
+  constraint (`days`, `slots_per_day_minutes`, `holidays`), or the documented
+  Phase 1 default (Monday-Friday, four 2-hour slots, no holidays) when the job
+  pinned no configuration (`constraint_config_version_id` is None).
+- **Constraint configuration**: when the job pins
+  `constraint_config_version_id` the runner loads that published version and
+  hands it to `solve(input, config)`; a job with no pinned configuration solves
+  with the frozen default taxonomy (the kernel's Phase 1 defaults).
 - **Links, overrides**: empty for this task; the kernel accepts them and
   `SolveInput` carries the fields, but nothing in the pinned inputs feeds them.
 
@@ -46,6 +52,13 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from campus_sat.audit.ledger import append_audit
+from campus_sat.config.constraint_config import (
+    ConstraintConfig,
+    ConstraintConfigNotFound,
+    current_constraint_config_version_id,
+    get_constraint_config,
+    term_grid_parameters,
+)
 from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot, utcnow
 from campus_sat.ib.contracts import FacultyDTO, RoomDTO
 from campus_sat.projection.engine import get_projection_version
@@ -69,16 +82,9 @@ from campus_sat.solver.models import (
     SolveInput,
     SolveOutput,
     TermGrid,
+    Unavailability,
 )
 
-#: Default weekly grid: Monday-Friday, four 2-hour teaching slots (08:00-16:00).
-DEFAULT_TEACHING_DAYS: tuple[str, ...] = ("MON", "TUE", "WED", "THU", "FRI")
-DEFAULT_SLOTS_PER_DAY_MINUTES: tuple[tuple[int, int], ...] = (
-    (480, 600),
-    (600, 720),
-    (720, 840),
-    (840, 960),
-)
 #: One weekly meeting of one hour per projected section.
 DEFAULT_MEETINGS_PER_WEEK = 1
 DEFAULT_SESSION_MINUTES = 60
@@ -104,13 +110,23 @@ def submit_solve(session: Session, request: SolveRequest, actor: Actor) -> Solve
     """Queue a solve job pinned to the projection's snapshot, setup and versions.
 
     The snapshot and setup version are the ones the projection pinned, so a
-    solve always reads exactly the master data and projection it names. Raises
-    `ProjectionVersionNotFound`, `SnapshotNotFound` or `SetupVersionNotFound`
+    solve always reads exactly the master data and projection it names. The
+    constraint configuration pinned is the request's version when it names one
+    (validated to exist), else the current published version, else None (the
+    frozen default taxonomy). Raises `ProjectionVersionNotFound`,
+    `SnapshotNotFound`, `SetupVersionNotFound` or `ConstraintConfigNotFound`
     when a pinned row is missing.
     """
     projection = get_projection_version(session, request.projection_version_id)
     snapshot = get_snapshot(session, projection.snapshot_id)
     setup = get_setup_version(session, projection.setup_version_id)
+
+    config_version_id = request.constraint_config_version_id
+    if config_version_id is None:
+        config_version_id = current_constraint_config_version_id(session)
+    else:
+        # A named version must be a real published configuration.
+        get_constraint_config(session, config_version_id)
 
     job = SolveJob(
         id=uuid.uuid4(),
@@ -119,7 +135,7 @@ def submit_solve(session: Session, request: SolveRequest, actor: Actor) -> Solve
         snapshot_id=snapshot.id,
         setup_version_id=setup.id,
         projection_version_id=projection.id,
-        constraint_config_version_id=request.constraint_config_version_id,
+        constraint_config_version_id=config_version_id,
         weight_profile_id=request.weight_profile_id,
         cancel_requested=False,
         created_by=actor.actor_id,
@@ -207,8 +223,11 @@ def run_next_job(session: Session) -> None:
             _finish_cancelled(session, job, runtime_seconds=None)
             return
         snapshot, projection, setup = _pinned_inputs(session, job)
-        solve_input = build_solve_input(snapshot, projection, setup)
-        output = solve(solve_input)
+        config = _pinned_config(session, job)
+        solve_input = build_solve_input(snapshot, projection, setup, config=config)
+        # A job that pinned no configuration calls the kernel's plain seam, so a
+        # worker test's one-argument kernel double keeps working.
+        output = solve(solve_input, config) if config is not None else solve(solve_input)
 
         # Re-read the flag: a cancellation may have arrived while solving.
         session.refresh(job)
@@ -253,14 +272,25 @@ def _pinned_inputs(
 
     All three are pinned and all three are read: the projection fixes which
     sections exist, the setup version carries the Registrar's faculty rules
-    (qualifications and contact-hour limits) and the snapshot carries the rooms
-    and the IB faculty roster. A pinned row that is gone cannot run and fails
-    loudly here rather than solving against other data.
+    (qualifications, availability, preferences and contact-hour limits) and the
+    snapshot carries the rooms and the IB faculty roster. A pinned row that is
+    gone cannot run and fails loudly here rather than solving against other data.
     """
     snapshot = get_snapshot(session, job.snapshot_id)
     setup = get_setup_version(session, job.setup_version_id)
     projection = get_projection_version(session, job.projection_version_id)
     return snapshot, projection, setup
+
+
+def _pinned_config(session: Session, job: SolveJob) -> ConstraintConfig | None:
+    """The constraint configuration version the job pinned, or None (defaults).
+
+    A pinned id that is no longer a published version fails loudly, as a missing
+    pinned snapshot does, rather than solving against another configuration.
+    """
+    if job.constraint_config_version_id is None:
+        return None
+    return get_constraint_config(session, job.constraint_config_version_id)
 
 
 # --- mapping pinned rows to the kernel's input ----------------------------------
@@ -269,10 +299,11 @@ def _pinned_inputs(
 def _faculty(payloads: dict, setup: SetupVersion) -> list[Faculty]:
     """The faculty input: the Registrar's published setup rules over IB's roster.
 
-    The pinned setup version owns each member's qualification list and
-    contact-hour limit: they are Registrar-edited master data, not IB's. The
-    snapshot's `FacultyDTO` rows supply only the members the setup does not name
-    (with IB's qualification and limit), so nobody IB knows is silently dropped.
+    The pinned setup version owns each member's qualification list, contact-hour
+    limit, preferred teaching days and declared unavailability: they are
+    Registrar-edited master data, not IB's. The snapshot's `FacultyDTO` rows
+    supply only the members the setup does not name (with IB's qualification and
+    limit), so nobody IB knows is silently dropped.
     """
     members: list[Faculty] = []
     seen: set[str] = set()
@@ -286,6 +317,13 @@ def _faculty(payloads: dict, setup: SetupVersion) -> list[Faculty]:
                 faculty_id=entry.id,
                 qualified_courses=list(entry.courses),
                 contact_hour_limit=entry.contact_hour_limit,
+                unavailable=[
+                    Unavailability(
+                        day=block.day, start_min=block.start_min, end_min=block.end_min
+                    )
+                    for block in entry.unavailable
+                ],
+                preferred_days=list(entry.preferred_days),
             )
         )
     for dto in (FacultyDTO.model_validate(row) for row in payloads.get("faculty") or []):
@@ -302,15 +340,30 @@ def _faculty(payloads: dict, setup: SetupVersion) -> list[Faculty]:
     return members
 
 
+def _term_grid(config: ConstraintConfig | None) -> TermGrid:
+    """The weekly grid a solve places sections in: configured, else Phase 1 default."""
+    days, slots, holidays = term_grid_parameters(config)
+    return TermGrid(
+        days=list(days),
+        slots_per_day_minutes=list(slots),
+        holidays=list(holidays),
+    )
+
+
 def build_solve_input(
-    snapshot: Snapshot, projection: ProjectionVersion, setup: SetupVersion
+    snapshot: Snapshot,
+    projection: ProjectionVersion,
+    setup: SetupVersion,
+    *,
+    config: ConstraintConfig | None = None,
 ) -> SolveInput:
     """The kernel input for one pinned projection, snapshot and setup version.
 
     Deterministic and documented in the module docstring: sections from the
     projection's per-course counts, rooms from the snapshot rows, faculty rules
-    from the setup version, and the default weekly grid. No IB call and no later
-    version is read.
+    from the setup version, and the weekly grid the configured `term_dates`
+    constraint names (the Phase 1 default when no configuration is given). No IB
+    call and no later version is read.
     """
     payloads = snapshot.raw_payloads or {}
     rooms = [
@@ -341,10 +394,7 @@ def build_solve_input(
             )
 
     return SolveInput(
-        term=TermGrid(
-            days=list(DEFAULT_TEACHING_DAYS),
-            slots_per_day_minutes=list(DEFAULT_SLOTS_PER_DAY_MINUTES),
-        ),
+        term=_term_grid(config),
         sections=sections,
         rooms=rooms,
         faculty=faculty,

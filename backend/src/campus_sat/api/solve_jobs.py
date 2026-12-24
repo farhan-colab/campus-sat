@@ -12,6 +12,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, status
 
 from campus_sat.api.deps import ActorDep, SessionDep
+from campus_sat.config.constraint_config import ConstraintConfigNotFound
 from campus_sat.projection.engine import ProjectionVersionNotFound
 from campus_sat.rbac.capabilities import Capability, require_capability
 from campus_sat.setup.service import SetupVersionNotFound
@@ -51,6 +52,11 @@ def submit_solve_job(body: SolveRequest, session: SessionDep, actor: ActorDep) -
         raise HTTPException(
             status_code=404,
             detail=f"the projection pins a setup version that does not exist: {exc}",
+        ) from exc
+    except ConstraintConfigNotFound as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown constraint config version {body.constraint_config_version_id}",
         ) from exc
     return SubmitSolveResult(job_id=job.id)
 
