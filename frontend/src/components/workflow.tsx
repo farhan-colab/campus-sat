@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import type { Placement, SectionWrite } from "@/api/client";
+import type { Placement, SectionWrite, ValidationIssue } from "@/api/client";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
@@ -28,6 +28,31 @@ export function Field({
 export function ErrorAlert({ error }: { error: string | null }) {
   if (!error) return null;
   return <Alert variant="destructive">{error}</Alert>;
+}
+
+/** A list of validation reasons, shown whenever the API (or the form) refuses a write. */
+export function Issues({ issues, title }: { issues: ValidationIssue[]; title: string }) {
+  if (issues.length === 0) return null;
+  return (
+    <Alert variant="destructive">
+      <p className="mb-1 font-medium">{title}</p>
+      <ul className="list-disc space-y-1 pl-4 text-xs">
+        {issues.map((issue, index) => (
+          <li key={`${issue.path}-${index}`}>
+            <span className="font-mono">{issue.path || "(request)"}</span>: {issue.reason}
+          </li>
+        ))}
+      </ul>
+    </Alert>
+  );
+}
+
+/** Comma-separated text -> trimmed, non-empty entries. */
+export function splitList(text: string): string[] {
+  return text
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
 }
 
 /** A padded JSON payload (an audit row's before/after, a diagnostic). */

@@ -35,7 +35,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { ErrorAlert, KeyValues, clockToMinutes, minutesToClock } from "@/components/workflow";
+import {
+  ErrorAlert,
+  Issues,
+  KeyValues,
+  clockToMinutes,
+  minutesToClock,
+  splitList,
+} from "@/components/workflow";
 
 /** One constraint as the editable row of the configuration form. */
 interface ConstraintRow {
@@ -52,7 +59,7 @@ interface ConstraintRow {
 interface ParamRow {
   name: string;
   value: string;
-  shape: "number" | "days" | "slots";
+  shape: "number" | "days" | "slots" | "json";
 }
 
 interface ProfileRow {
@@ -79,11 +86,11 @@ const DEFAULT_WEIGHTS: Record<string, string> = {
   overload_allowed: "1",
 };
 
-function splitList(text: string): string[] {
-  return text
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+/** A real calendar date as `YYYY-MM-DD`; `2027-02-30` is not one. */
+function isIsoDate(text: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const date = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === text;
 }
 
 function paramRowOf(name: string, value: unknown): ParamRow {
@@ -102,8 +109,9 @@ function paramRowOf(name: string, value: unknown): ParamRow {
     );
     return { name, value: slots.join(", "), shape: "slots" };
   }
-  // Unknown shapes stay read-only as their JSON, so nothing is silently lost.
-  return { name, value: JSON.stringify(value), shape: "days" };
+  // Unknown shapes stay read-only as their raw JSON (`shape: "json"`), so they
+  // survive a save untouched and nothing is silently lost.
+  return { name, value: JSON.stringify(value), shape: "json" };
 }
 
 function constraintRowsOf(defs: ConstraintDef[]): ConstraintRow[] {
@@ -146,6 +154,14 @@ function parseParam(row: ParamRow, path: string, issues: ValidationIssue[]): unk
     }
     return slots;
   }
+  if (row.shape === "json") {
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      issues.push({ path, reason: `${row.name} ${JSON.stringify(row.value)} is not valid JSON` });
+      return null;
+    }
+  }
   return splitList(row.value);
 }
 
@@ -158,10 +174,10 @@ function constraintDefOf(
   if (row.weight.trim() === "" || Number.isNaN(weight)) {
     issues.push({ path: `${path}.weight`, reason: `weight ${JSON.stringify(row.weight)} is not a number` });
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(row.effective_from)) {
+  if (!isIsoDate(row.effective_from)) {
     issues.push({
       path: `${path}.effective_from`,
-      reason: `effective_from ${JSON.stringify(row.effective_from)} is not a date (YYYY-MM-DD)`,
+      reason: `effective_from ${JSON.stringify(row.effective_from)} is not a real date (YYYY-MM-DD)`,
     });
   }
   const parameters: Record<string, unknown> = {};
@@ -188,23 +204,6 @@ function profileRowsOf(view: WeightProfilesView): ProfileRow[] {
     }
     return { id: profile.id, name: profile.name, weights };
   });
-}
-
-/** A list of validation reasons, shown whenever the API (or the form) refuses a write. */
-function Issues({ issues, title }: { issues: ValidationIssue[]; title: string }) {
-  if (issues.length === 0) return null;
-  return (
-    <Alert variant="destructive">
-      <p className="mb-1 font-medium">{title}</p>
-      <ul className="list-disc space-y-1 pl-4 text-xs">
-        {issues.map((issue, index) => (
-          <li key={`${issue.path}-${index}`}>
-            <span className="font-mono">{issue.path || "(request)"}</span>: {issue.reason}
-          </li>
-        ))}
-      </ul>
-    </Alert>
-  );
 }
 
 /**
@@ -486,13 +485,20 @@ export function InstituteConfig({ actorId }: { actorId: string }) {
                       <div className="space-y-1">
                         {row.parameters.map((param, paramIndex) => (
                           <label key={param.name} className="block text-xs">
-                            <span className="font-mono text-muted-foreground">{param.name}</span>
+                            <span className="font-mono text-muted-foreground">
+                              {param.name}
+                              {param.shape === "json" ? " (JSON, read-only)" : ""}
+                            </span>
                             <Input
                               aria-label={`${row.key} ${param.name}`}
                               className="mt-1 h-8"
                               value={param.value}
-                              onChange={(event) =>
-                                updateParam(index, paramIndex, event.target.value)
+                              readOnly={param.shape === "json"}
+                              onChange={
+                                param.shape === "json"
+                                  ? undefined
+                                  : (event) =>
+                                      updateParam(index, paramIndex, event.target.value)
                               }
                             />
                           </label>

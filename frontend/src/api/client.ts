@@ -10,13 +10,30 @@
 /** One normalised snapshot dataset, as rows of JSON objects. */
 export type SnapshotRows = Record<string, Record<string, unknown>[]>;
 
+/**
+ * The datasets a snapshot holds, in ingestion order: the term record, the row
+ * lists, then the term's sections. A count is returned for each of them.
+ */
+export type SnapshotDataset =
+  | "term"
+  | "students"
+  | "programs"
+  | "course_offerings"
+  | "rooms"
+  | "enrollments"
+  | "faculty"
+  | "requirement_progress"
+  | "sections";
+
 /** Per-dataset row counts (the brief's `contents["students"]` accessor). */
-export type SnapshotCounts = Record<string, number>;
+export type SnapshotCounts = Record<SnapshotDataset, number>;
 
 /**
  * The snapshot's normalised contents: a count per dataset (`students`, …)
  * plus the rows themselves under `rows`. The API sends both in one object,
- * so counts are read off the object and rows through `contents.rows`.
+ * so counts are read off the object and rows through `contents.rows`. The
+ * dataset keys and `rows` are disjoint, so the intersection keeps counts
+ * typed as numbers and `rows` typed as the row lists.
  */
 export type SnapshotContents = SnapshotCounts & { rows: SnapshotRows };
 

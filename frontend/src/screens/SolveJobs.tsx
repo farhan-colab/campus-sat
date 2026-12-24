@@ -47,26 +47,42 @@ export function SolveJobs({ actorId }: { actorId: string }) {
   const [jobId, setJobId] = useState("");
   const [job, setJob] = useState<SolveJobView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [polling, setPolling] = useState(false);
   const timer = useRef<number | null>(null);
 
   // The configured weight-profile set (Institute configuration), not a UI constant.
+  // A failure to load it is shown, so the built-in fallback names are never
+  // presented as if they were the configured set.
   useEffect(() => {
     let cancelled = false;
     void getWeightProfiles(actorId)
       .then((view) => {
-        if (cancelled || view.profiles.length === 0) return;
+        if (cancelled) return;
         const configured = view.profiles.map((profile) => ({
           id: profile.id,
           name: profile.name,
         }));
+        if (configured.length === 0) {
+          setProfileError(
+            "No weight profiles are configured; the built-in default names are shown.",
+          );
+          return;
+        }
         setProfileList(configured);
         setWeightProfileId((current) =>
           configured.some((profile) => profile.id === current) ? current : configured[0].id,
         );
+        setProfileError(null);
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (cancelled) return;
+        setProfileError(
+          `Could not load the configured weight profiles (${errorMessage(err)}); ` +
+            "the built-in default names are shown.",
+        );
+      });
     return () => {
       cancelled = true;
     };
@@ -191,7 +207,7 @@ export function SolveJobs({ actorId }: { actorId: string }) {
             <Button
               variant="outline"
               onClick={() => setPolling((current) => !current)}
-              disabled={!jobId.trim()}
+              disabled={busy || !jobId.trim()}
             >
               {polling ? "Stop polling" : "Poll every 2s"}
             </Button>
@@ -205,6 +221,7 @@ export function SolveJobs({ actorId }: { actorId: string }) {
               </Button>
             )}
           </div>
+          <ErrorAlert error={profileError} />
           <ErrorAlert error={error} />
         </CardContent>
       </Card>

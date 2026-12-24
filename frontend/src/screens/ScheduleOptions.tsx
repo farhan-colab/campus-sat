@@ -60,9 +60,12 @@ export function ScheduleOptions({ actorId }: { actorId: string }) {
   const [proposal, setProposal] = useState<ProposalView | null>(null);
   const [options, setOptions] = useState<ScheduleOption[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // The configured weight-profile set (Institute configuration), not a UI constant.
+  // A failure to load it is shown, so the built-in fallback names are never
+  // presented as if they were the configured set.
   useEffect(() => {
     let cancelled = false;
     void getWeightProfiles(actorId)
@@ -72,14 +75,26 @@ export function ScheduleOptions({ actorId }: { actorId: string }) {
           id: profile.id,
           name: profile.name,
         }));
-        if (configured.length === 0) return;
+        if (configured.length === 0) {
+          setProfileError(
+            "No weight profiles are configured; the built-in default names are shown.",
+          );
+          return;
+        }
         setProfileList(configured);
         setProfiles((current) => {
           const kept = current.filter((id) => configured.some((profile) => profile.id === id));
           return kept.length > 0 ? kept : configured.slice(0, 2).map((profile) => profile.id);
         });
+        setProfileError(null);
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (cancelled) return;
+        setProfileError(
+          `Could not load the configured weight profiles (${errorMessage(err)}); ` +
+            "the built-in default names are shown.",
+        );
+      });
     return () => {
       cancelled = true;
     };
@@ -269,6 +284,7 @@ export function ScheduleOptions({ actorId }: { actorId: string }) {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
+          <ErrorAlert error={profileError} />
           <div className="flex flex-wrap items-center gap-4">
             {profileList.map((profile) => (
               <label key={profile.id} className="flex items-center gap-2 text-sm">

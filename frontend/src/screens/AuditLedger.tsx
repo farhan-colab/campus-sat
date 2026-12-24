@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { errorMessage, listAudit, sectionHistory, type AuditEvent } from "@/api/client";
 import { Button } from "@/components/ui/button";
@@ -44,7 +44,12 @@ export function AuditLedger({ actorId }: { actorId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const refresh = useCallback(async () => {
+  /**
+   * Read the ledger with the filters as they now stand. Filters are applied
+   * when asked for (Refresh, or Enter in a filter field) rather than on every
+   * keystroke, so typing a filter does not fire a query per character.
+   */
+  async function refresh() {
     setBusy(true);
     try {
       setRows(
@@ -61,11 +66,13 @@ export function AuditLedger({ actorId }: { actorId: string }) {
     } finally {
       setBusy(false);
     }
-  }, [actorId, limit, action, entity, entityId]);
+  }
 
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+    // Read once for the acting user; filters apply through the Refresh button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [actorId]);
 
   function loadHistory() {
     void (async () => {
@@ -91,46 +98,54 @@ export function AuditLedger({ actorId }: { actorId: string }) {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          <div className="grid gap-3 md:grid-cols-4">
-            <Field label="Limit">
-              <Input
-                aria-label="Ledger limit"
-                inputMode="numeric"
-                value={limit}
-                onChange={(event) => setLimit(event.target.value)}
-              />
-            </Field>
-            <Field label="Action">
-              <Input
-                aria-label="Action filter"
-                list="known-actions"
-                value={action}
-                onChange={(event) => setAction(event.target.value)}
-              />
-              <datalist id="known-actions">
-                {KNOWN_ACTIONS.map((name) => (
-                  <option key={name} value={name} />
-                ))}
-              </datalist>
-            </Field>
-            <Field label="Entity">
-              <Input
-                aria-label="Entity filter"
-                value={entity}
-                onChange={(event) => setEntity(event.target.value)}
-              />
-            </Field>
-            <Field label="Entity id">
-              <Input
-                aria-label="Entity id filter"
-                value={entityId}
-                onChange={(event) => setEntityId(event.target.value)}
-              />
-            </Field>
-          </div>
-          <Button variant="outline" onClick={() => void refresh()} disabled={busy}>
-            Refresh
-          </Button>
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void refresh();
+            }}
+          >
+            <div className="grid gap-3 md:grid-cols-4">
+              <Field label="Limit">
+                <Input
+                  aria-label="Ledger limit"
+                  inputMode="numeric"
+                  value={limit}
+                  onChange={(event) => setLimit(event.target.value)}
+                />
+              </Field>
+              <Field label="Action">
+                <Input
+                  aria-label="Action filter"
+                  list="known-actions"
+                  value={action}
+                  onChange={(event) => setAction(event.target.value)}
+                />
+                <datalist id="known-actions">
+                  {KNOWN_ACTIONS.map((name) => (
+                    <option key={name} value={name} />
+                  ))}
+                </datalist>
+              </Field>
+              <Field label="Entity">
+                <Input
+                  aria-label="Entity filter"
+                  value={entity}
+                  onChange={(event) => setEntity(event.target.value)}
+                />
+              </Field>
+              <Field label="Entity id">
+                <Input
+                  aria-label="Entity id filter"
+                  value={entityId}
+                  onChange={(event) => setEntityId(event.target.value)}
+                />
+              </Field>
+            </div>
+            <Button type="submit" variant="outline" disabled={busy}>
+              Refresh
+            </Button>
+          </form>
           <ErrorAlert error={error} />
           <Table>
             <TableHeader>

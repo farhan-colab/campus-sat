@@ -29,17 +29,37 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { ErrorAlert, Field, KeyValues } from "@/components/workflow";
 
-/** `CHEM-101=6` lines -> `{ "CHEM-101": 6 }`; the API rejects anything else. */
-function parseCapacityLines(text: string): Record<string, number> {
+/**
+ * `CHEM-101=6` lines -> `{ "CHEM-101": 6 }`. Every non-blank line must be a
+ * course and a positive seat count; a line that is not is reported back so the
+ * screen refuses the run instead of quietly falling back to the default
+ * capacity for that course.
+ */
+function parseCapacityLines(text: string): {
+  capacity: Record<string, number>;
+  malformed: string[];
+} {
   const capacity: Record<string, number> = {};
+  const malformed: string[] = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const [courseId, seats] = trimmed.split("=").map((part) => part.trim());
+    const parts = trimmed.split("=").map((part) => part.trim());
+    const [courseId, seats] = parts;
     const value = Number(seats);
-    if (courseId && Number.isFinite(value) && value > 0) capacity[courseId] = value;
+    if (
+      parts.length !== 2 ||
+      !courseId ||
+      !seats ||
+      !Number.isFinite(value) ||
+      value <= 0
+    ) {
+      malformed.push(trimmed);
+      continue;
+    }
+    capacity[courseId] = value;
   }
-  return capacity;
+  return { capacity, malformed };
 }
 
 function tierCells(values: Partial<Record<string, number>> | undefined) {
@@ -85,10 +105,17 @@ export function ProjectionReview({ actorId }: { actorId: string }) {
 
   function projectTerm() {
     void run(async () => {
+      const { capacity, malformed } = parseCapacityLines(capacityText);
+      if (malformed.length > 0) {
+        throw new Error(
+          'Section capacity lines must be "COURSE=SEATS" with a positive number of seats; fix: ' +
+            malformed.map((line) => JSON.stringify(line)).join(", "),
+        );
+      }
       const created = await createProjection(termId.trim(), actorId, {
         snapshot_id: snapshotId.trim() || undefined,
         setup_version_id: setupVersionId.trim() || undefined,
-        section_capacity: parseCapacityLines(capacityText),
+        section_capacity: capacity,
       });
       await load(created.projection_version_id);
     });

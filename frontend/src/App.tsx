@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { ApprovalExport } from "@/screens/ApprovalExport";
 import { AuditLedger } from "@/screens/AuditLedger";
@@ -62,6 +62,17 @@ export default function App() {
   const [screen, setScreen] = useState(() =>
     screenFromHash(typeof window === "undefined" ? "" : window.location.hash),
   );
+
+  // Follow the hash when it changes outside the tab control (a pasted link, the
+  // browser's back/forward, or a hand-edited hash), not only when the page loads.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    function onHashChange() {
+      setScreen(screenFromHash(window.location.hash));
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   function select(next: string) {
     setScreen(next);

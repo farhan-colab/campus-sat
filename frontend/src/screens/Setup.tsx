@@ -30,9 +30,11 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   ErrorAlert,
   Field,
+  Issues,
   KeyValues,
   clockToMinutes,
   minutesToClock,
+  splitList,
 } from "@/components/workflow";
 
 /** One faculty member as the editable row of the setup form. */
@@ -62,13 +64,6 @@ const EMPTY_PARTITIONS: PartitionTexts = {
   building_programs: "",
   room_course_types: "",
 };
-
-function splitList(text: string): string[] {
-  return text
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
 
 function splitWords(text: string): string[] {
   return text
@@ -467,19 +462,7 @@ export function Setup({ actorId }: { actorId: string }) {
           {notice && (
             <Alert variant={issues.length > 0 ? "destructive" : "default"}>{notice}</Alert>
           )}
-          {issues.length > 0 && (
-            <Alert variant="destructive">
-              <p className="mb-1 font-medium">Validation errors (nothing was saved)</p>
-              <ul className="list-disc space-y-1 pl-4 text-xs">
-                {issues.map((issue, index) => (
-                  <li key={`${issue.path}-${index}`}>
-                    <span className="font-mono">{issue.path || "(request)"}</span>:{" "}
-                    {issue.reason}
-                  </li>
-                ))}
-              </ul>
-            </Alert>
-          )}
+          <Issues issues={issues} title="Validation errors (nothing was saved)" />
           {published && (
             <KeyValues
               items={[

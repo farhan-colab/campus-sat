@@ -11,7 +11,9 @@ export default defineConfig({
   server: {
     proxy: {
       // The FastAPI backend; keeps the client's relative /api base working in dev.
-      "/api": "http://localhost:8000",
+      // The backend binds 127.0.0.1, so the target names that address directly
+      // rather than `localhost` (which resolves to ::1 first on some hosts).
+      "/api": "http://127.0.0.1:8000",
     },
   },
 });
