@@ -521,7 +521,7 @@ def run_replay(
             term_id, snapshot1.id, projection, job.best_so_far
         )
     except UnplacedSolveSection as exc:
-        raise ReplayFailed(f"the provisional solve left a section unplaced: {exc}") from exc
+        raise ReplayFailed(str(exc)) from exc
     provisional_proposal = create_proposal(
         session,
         None,
