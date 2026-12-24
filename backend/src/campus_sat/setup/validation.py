@@ -10,6 +10,7 @@ qualifications, chemistry-lab exclusivity) always run.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -48,7 +49,9 @@ class AvailabilityBlock(_DraftModel):
 class FacultySetup(_DraftModel):
     id: str
     courses: list[str] = Field(default_factory=list)
-    contact_hour_limit: int = 0
+    #: Weekly contact-hour ceiling. None = no limit (matching the kernel's
+    #: `Faculty.contact_hour_limit`); an explicit 0 still means zero hours.
+    contact_hour_limit: int | None = None
     #: Days the faculty member prefers to teach on (empty = no preference).
     preferred_days: list[str] = Field(default_factory=list)
     #: Declared blackouts: the solver never schedules the member inside them.
@@ -264,6 +267,25 @@ def _validate_study_plans(
                         )
                     )
         for level, courses in sorted(levels.items()):
+            if level < 1:
+                errors.append(
+                    ValidationError(
+                        path=f"{path}.{level}",
+                        reason=f"level {level} of program {program_id!r} is invalid: levels start at 1",
+                    )
+                )
+            if master.known and program_id in master.programs:
+                level_count = master.programs[program_id]
+                if level > level_count:
+                    errors.append(
+                        ValidationError(
+                            path=f"{path}.{level}",
+                            reason=(
+                                f"level {level} of program {program_id!r} is above the "
+                                f"programme's {level_count} level(s)"
+                            ),
+                        )
+                    )
             if not courses:
                 errors.append(
                     ValidationError(
@@ -292,7 +314,14 @@ def _validate_faculty(faculty: list[FacultySetup], master: MasterData) -> list[V
         path = f"faculty.{entry.id}"
         if not entry.id.strip():
             errors.append(ValidationError(path=path, reason="faculty id is required"))
-        if entry.contact_hour_limit < 0:
+        elif master.known and entry.id not in master.faculty:
+            errors.append(
+                ValidationError(
+                    path=path,
+                    reason=f"faculty {entry.id!r} is not in the snapshot roster",
+                )
+            )
+        if entry.contact_hour_limit is not None and entry.contact_hour_limit < 0:
             errors.append(
                 ValidationError(
                     path=path,
@@ -357,10 +386,36 @@ def _validate_faculty(faculty: list[FacultySetup], master: MasterData) -> list[V
 
 
 def _validate_unit_caps(unit_caps: list[UnitCapBand]) -> list[ValidationError]:
-    """CGPA bands must be unambiguous and must allow a real term load."""
+    """CGPA bands must be unambiguous, finite, start at 0.0 and allow a real load."""
     errors: list[ValidationError] = []
     seen: set[float] = set()
-    for band in sorted(unit_caps, key=lambda band: band.min_cgpa):
+    finite: list[UnitCapBand] = []
+    for band in unit_caps:
+        if not isfinite(band.min_cgpa):
+            errors.append(
+                ValidationError(
+                    path=f"unit_caps.{band.min_cgpa}",
+                    reason=(
+                        f"CGPA band min_cgpa {band.min_cgpa!r} is invalid: "
+                        f"a band boundary must be a finite number"
+                    ),
+                )
+            )
+            continue
+        finite.append(band)
+    if finite:
+        lowest = min(band.min_cgpa for band in finite)
+        if lowest > 0:
+            errors.append(
+                ValidationError(
+                    path="unit_caps",
+                    reason=(
+                        f"CGPA bands need a bottom band starting at 0.0; "
+                        f"the lowest min_cgpa is {lowest}"
+                    ),
+                )
+            )
+    for band in sorted(finite, key=lambda band: band.min_cgpa):
         path = f"unit_caps.{band.min_cgpa}"
         if band.min_cgpa < 0:
             errors.append(

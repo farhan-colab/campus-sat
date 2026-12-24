@@ -381,6 +381,26 @@ def test_fully_specified_course_discloses_no_skipped_gates(client, registrar, sn
     assert result.assumptions["eligibility"]["CHEM-101"]["gates_skipped"] == chem101.gates_skipped
 
 
+def test_missing_study_plans_are_disclosed_as_a_skipped_requirement_gate(
+    client, registrar, snapshot, term_fixture
+):
+    params = {"term_id": term_fixture.term_id}
+    no_plans = projection_setup_payload() | {"study_plans": {}}
+    stored = client.put(
+        "/api/setup/draft", json=no_plans, params=params, headers=registrar.headers
+    )
+    assert stored.status_code == 200, stored.text
+    published = client.post("/api/setup/publish", params=params, headers=registrar.headers)
+    assert published.status_code == 201, published.text
+
+    run = run_projection(client, registrar, snapshot, published.json())
+    disclosed = run.assumptions["eligibility"]["MATH-101"]["gates_skipped"]
+    assert "REQUIREMENT" in disclosed
+    assert "study plan" in disclosed["REQUIREMENT"]
+    assert run.course("MATH-101").gates_skipped == disclosed
+    assert run.course("MATH-101").students_total == 0
+
+
 # --- tiers and section math ---------------------------------------------------
 
 
@@ -504,6 +524,53 @@ def test_override_is_versioned_and_audited(client, registrar, snapshot, setup, a
     assert new["projection_version_id_new"] != pid
     assert client.get(f"/api/projections/{pid}").json()["courses"]["CHEM-101"]["sections"] != 3
     assert audit_rows.last("PROJECTION_OVERRIDDEN").entity_id == pid
+
+
+def test_override_recomputes_instructor_cap_applied(client, registrar, snapshot, setup):
+    original = run_projection(client, registrar, snapshot, setup)
+    pid = original.projection_version_id
+    # Default CHEM-101: demand needs 2 sections and 2 instructors are qualified,
+    # so the cap did not reduce the count.
+    assert original.course("CHEM-101").sections == 2
+    assert original.course("CHEM-101").instructor_cap_applied is False
+
+    resp = client.post(
+        f"/api/projections/{pid}/overrides",
+        json={"course_id": "CHEM-101", "sections": 3, "reason": "new lab cohort"},
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 201, resp.text
+    new_id = resp.json()["projection_version_id_new"]
+    course = ProjectedCourse(read_projection(client, registrar, new_id)["courses"]["CHEM-101"])
+    assert course.sections == 3
+    # Three sections exceed the two qualified instructors: the cap is reached.
+    assert course.instructor_cap_applied is True
+
+
+def test_projection_version_numbers_are_unique_per_term(
+    client, registrar, snapshot, setup, session_factory
+):
+    import uuid
+
+    from sqlalchemy.exc import IntegrityError
+
+    from campus_sat.db.models import ProjectionVersion
+
+    run = run_projection(client, registrar, snapshot, setup)
+    with session_factory() as session:
+        session.add(
+            ProjectionVersion(
+                id=uuid.uuid4(),
+                term_id=TERM_ID,
+                version=run.body["version"],
+                snapshot_id=uuid.UUID(snapshot["snapshot_id"]),
+                setup_version_id=uuid.UUID(setup["setup_version_id"]),
+                payload={"courses": {}, "assumptions": {}},
+                created_by="registrar",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
 
 
 def test_override_supersedes_only_the_named_course(client, registrar, snapshot, setup):

@@ -25,11 +25,13 @@ Mapping from the pinned inputs to `SolveInput` (`build_solve_input`):
 - **Faculty** rules come from the pinned setup version's `faculty` payload: the
   Registrar publishes each member's `courses` (qualifications),
   `contact_hour_limit`, `preferred_days` and `unavailable` blackouts, and a
-  schedule must follow them. Members the setup does not name, and the roster
-  order, come from the snapshot's IB `faculty` dataset (`FacultyDTO`), so a
-  faculty member the Registrar never listed is not silently dropped from the
-  input. IB publishes no faculty availability or day preferences: those are
-  the Registrar's setup data alone.
+  schedule must follow them. Members the setup names come first, in the setup
+  payload's order; the snapshot's IB `faculty` dataset (`FacultyDTO`) then adds
+  the members the setup does not name, in IB roster order, so a faculty member
+  the Registrar never listed is not silently dropped from the input. A
+  duplicate faculty id uses the first setup entry (the same dedupe the
+  projection's qualified-faculty count uses). IB publishes no faculty
+  availability or day preferences: those are the Registrar's setup data alone.
 - **Term grid** comes from the pinned constraint configuration's `term_dates`
   constraint (`days`, `slots_per_day_minutes`, `holidays`), or the documented
   Phase 1 default (Monday-Friday, four 2-hour slots, no holidays) when the job
@@ -211,9 +213,11 @@ def run_next_job(session: Session) -> None:
     Claiming is an optimistic lock: the row is only taken when it is still
     QUEUED, so two workers never run the same job. The claim is committed
     before the solve, so a poller sees RUNNING and a cancellation can flip the
-    flag while CP-SAT is working. Any exception is recorded as FAILED on the
-    job (never raised out of the worker loop); returns without doing anything
-    when no job is queued.
+    flag while CP-SAT is working. An exception raised while reading the pinned
+    inputs or running the kernel is recorded as FAILED on the job instead of
+    propagating; returns without doing anything when no job is queued. Errors
+    outside that scope (claiming a job, or recording its outcome when the row
+    is gone) are not swallowed and raise.
     """
     job = _claim_next_job(session)
     if job is None:
@@ -304,7 +308,9 @@ def _faculty(payloads: dict, setup: SetupVersion) -> list[Faculty]:
     limit, preferred teaching days and declared unavailability: they are
     Registrar-edited master data, not IB's. The snapshot's `FacultyDTO` rows
     supply only the members the setup does not name (with IB's qualification and
-    limit), so nobody IB knows is silently dropped.
+    limit), so nobody IB knows is silently dropped. A duplicate faculty id uses
+    the first entry, the same dedupe `projection.engine.qualified_faculty_counts`
+    applies when it counts qualified instructors.
     """
     members: list[Faculty] = []
     seen: set[str] = set()
@@ -368,11 +374,14 @@ def projected_section_capacity(projection_payload: Mapping | None, course_id: st
     Read from the pinned projection's `assumptions.section_capacity[course_id].value`;
     a course the projection names no capacity for falls back to
     `DEFAULT_ENROLLMENT`, so the seats a section is solved and written with are
-    one convention for the solve job and the acceptance replay.
+    one convention for the solve job and the acceptance replay. A configured
+    value of 0 is kept (it is a real capacity), never replaced by the default.
     """
     assumptions = (projection_payload or {}).get("assumptions") or {}
     capacities = assumptions.get("section_capacity") or {}
-    return int((capacities.get(course_id) or {}).get("value") or DEFAULT_ENROLLMENT)
+    entry = capacities.get(course_id)
+    value = entry.get("value") if isinstance(entry, Mapping) else None
+    return DEFAULT_ENROLLMENT if value is None else int(value)
 
 
 def build_solve_input(
@@ -428,9 +437,24 @@ def build_solve_input(
 # --- finishing a job ------------------------------------------------------------
 
 
+#: Kernel verdicts a finished job may store. A kernel status outside this map
+#: is a defect: `_store_output` refuses it so the job is recorded FAILED
+#: instead of writing a status `to_view` would later fail to parse (500).
+KERNEL_STATUSES: dict[str, SolveJobStatus] = {
+    "FEASIBLE": SolveJobStatus.FEASIBLE,
+    "INFEASIBLE": SolveJobStatus.INFEASIBLE,
+    "CANCELLED": SolveJobStatus.CANCELLED,
+}
+
+
 def _store_output(session: Session, job: SolveJob, output: SolveOutput) -> None:
     """Store the kernel's verdict on the job row and audit the transition."""
-    job.status = output.status
+    try:
+        status = KERNEL_STATUSES[output.status]
+    except KeyError as exc:
+        raise RuntimeError(f"kernel returned unknown status {output.status!r}") from exc
+    observed = job.status
+    job.status = status.value
     job.runtime_seconds = output.metrics.runtime_seconds
     job.metrics = output.metrics.model_dump(mode="json")
     job.diagnostic = (
@@ -452,7 +476,7 @@ def _store_output(session: Session, job: SolveJob, output: SolveOutput) -> None:
         action="SOLVE_FINISHED",
         entity="solve_job",
         entity_id=str(job.id),
-        before={"status": SolveJobStatus.RUNNING.value},
+        before={"status": observed},
         after={
             "status": job.status,
             "runtime_seconds": job.runtime_seconds,
@@ -465,6 +489,7 @@ def _store_output(session: Session, job: SolveJob, output: SolveOutput) -> None:
 
 def _finish_cancelled(session: Session, job: SolveJob, *, runtime_seconds: float | None) -> None:
     """Finalise a cancelled run: CANCELLED, with no result stored."""
+    observed = job.status
     job.status = SolveJobStatus.CANCELLED.value
     job.runtime_seconds = runtime_seconds
     job.metrics = None
@@ -478,7 +503,7 @@ def _finish_cancelled(session: Session, job: SolveJob, *, runtime_seconds: float
         action="SOLVE_CANCELLED",
         entity="solve_job",
         entity_id=str(job.id),
-        before={"status": SolveJobStatus.RUNNING.value},
+        before={"status": observed},
         after={"status": job.status, "runtime_seconds": runtime_seconds},
     )
     session.commit()
@@ -490,7 +515,9 @@ def _finish_failed(session: Session, job: SolveJob, exc: Exception) -> None:
     job_id = job.id
     session.rollback()
     job = session.get(SolveJob, job_id)
-    assert job is not None, "a claimed solve job never disappears"
+    if job is None:
+        raise RuntimeError(f"claimed solve job {job_id} disappeared before its outcome")
+    observed = job.status
     job.status = SolveJobStatus.FAILED.value
     job.error = f"{type(exc).__name__}: {exc}"
     job.metrics = None
@@ -503,7 +530,7 @@ def _finish_failed(session: Session, job: SolveJob, exc: Exception) -> None:
         action="SOLVE_FAILED",
         entity="solve_job",
         entity_id=str(job.id),
-        before={"status": SolveJobStatus.RUNNING.value},
+        before={"status": observed},
         after={"status": job.status, "error": job.error},
     )
     session.commit()

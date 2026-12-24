@@ -103,13 +103,14 @@ def resolve_snapshot(
 
 
 def prefill(ib: IBAdapter | None, term_id: str | None) -> SetupDraft:
-    """An empty draft whose faculty come from IB (the only dataset IB holds)."""
+    """An empty draft whose faculty come from IB (the only dataset IB holds).
+
+    Raises `KeyError` when IB does not know `term_id`, so the route can answer
+    404 instead of pretending the term has an empty draft.
+    """
     if ib is None or term_id is None:
         return SetupDraft()
-    try:
-        rows = ib.fetch_faculty(term_id)
-    except KeyError:
-        return SetupDraft()
+    rows = ib.fetch_faculty(term_id)
     return SetupDraft(
         faculty=[
             FacultySetup(
@@ -126,8 +127,10 @@ def get_draft(session: Session) -> SetupDraftRow | None:
     return session.get(SetupDraftRow, DRAFT_ID)
 
 
-def draft_payload(session: Session) -> dict:
-    row = get_draft(session)
+def draft_payload(session: Session, row: SetupDraftRow | None = None) -> dict:
+    """The stored (or supplied) draft row as its normalised payload."""
+    if row is None:
+        row = get_draft(session)
     return SetupDraft.from_payload(row.payload if row else {}).to_payload()
 
 
@@ -139,8 +142,10 @@ def save_draft(
 ) -> dict:
     """Validate and store the draft. Raises `SetupRejected` and stores nothing on error.
 
-    The pinned `snapshot` is stored with the draft, so a later publish validates
-    the same master data even when the caller does not name it again.
+    A named `snapshot` is stored with the draft (replacing any earlier pin), so
+    a later publish validates the same master data even when the caller does not
+    name it again. An un-pinned save keeps the pin already stored: saving the
+    form without naming a term never silently unpins it.
     """
     errors = validate_setup(draft, snapshot)
     if errors:
@@ -157,7 +162,8 @@ def save_draft(
         session.add(row)
     else:
         row.payload = after
-        row.snapshot_id = snapshot_id
+        if snapshot is not None:
+            row.snapshot_id = snapshot_id
         row.updated_by = actor.actor_id
 
     append_audit(

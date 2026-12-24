@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -76,7 +76,9 @@ class SetupDraftRow(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
     snapshot_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
     updated_by: Mapped[str] = mapped_column(String(128), nullable=False)
 
 
@@ -100,14 +102,19 @@ class SetupVersion(Base):
 class ProjectionVersion(Base):
     """One projected section count per course for one term, frozen.
 
-    A projection version is immutable once written: an override inserts a new
-    version whose `previous_version_id` names the one it supersedes, so the
-    history is a chain and nothing is ever updated in place. `snapshot_id` and
+    A projection version is immutable once written: nothing is ever updated in
+    place. An override inserts a new version whose `previous_version_id` names
+    the one it supersedes, so override history is a chain; a fresh recompute
+    starts a new chain with `previous_version_id=None`. `snapshot_id` and
     `setup_version_id` pin the frozen snapshot and setup version the projection
-    was computed from; a later snapshot never changes this row.
+    was computed from; a later snapshot never changes this row. A term's version
+    numbers are unique (`(term_id, version)`).
     """
 
     __tablename__ = "projection_versions"
+    __table_args__ = (
+        UniqueConstraint("term_id", "version", name="uq_projection_versions_term_version"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     term_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)

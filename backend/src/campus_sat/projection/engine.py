@@ -166,6 +166,12 @@ def unmet_by_tier(students_by_tier: dict[Tier, int], seats: int) -> dict[Tier, i
 def qualified_faculty_counts(setup: SetupVersion) -> dict[str, int]:
     """Sections a course can staff: how many faculty are qualified to teach it.
 
+    One faculty member counts once per distinct qualified course, matching the
+    solve input's faculty dedupe (`solver.job_runner._faculty`: a duplicate id
+    uses the first setup entry). Duplicate setup entries or repeated courses
+    must not inflate the ceiling above the instructors the solver can actually
+    assign.
+
     The instructor cap is the configurable `section_ceiling` constraint (PRD
     §7.3): hard, never project a section no qualified instructor can take;
     soft, price the sections above the cap; disabled, do not cap at all. Phase
@@ -173,8 +179,13 @@ def qualified_faculty_counts(setup: SetupVersion) -> dict[str, int]:
     data; contact-hour weighing arrives with the configurable constraint set.
     """
     counts: dict[str, int] = defaultdict(int)
+    seen: set[str] = set()
     for entry in setup.payload.get("faculty") or []:
-        for course_id in entry.get("courses") or []:
+        faculty_id = entry.get("id")
+        if faculty_id in seen:
+            continue
+        seen.add(faculty_id)
+        for course_id in dict.fromkeys(entry.get("courses") or []):
             counts[course_id] += 1
     return dict(counts)
 
@@ -224,8 +235,8 @@ def project(
     assumptions; a course named in neither falls back to the qualified-faculty
     ceiling and `DEFAULT_SECTION_CAPACITY`. Every student each gate rejected is
     recorded in the assumptions payload, and every gate that could not be
-    evaluated at all (absent course level/prerequisites, absent unit-cap band)
-    is disclosed in `gates_skipped`, per course.
+    evaluated at all (absent course level/prerequisites, absent unit-cap band,
+    absent study plan) is disclosed in `gates_skipped`, per course.
 
     `config` is the published constraint configuration the projection reads:
     the `section_ceiling` constraint's kind, enabled flag, weight and parameters
@@ -554,6 +565,26 @@ def _record_projected_sections(
             )
 
 
+def _override_instructor_cap_applied(
+    course_id: str, assumptions: dict, sections: int
+) -> bool:
+    """Whether the hard instructor cap shapes an overridden section count.
+
+    `instructor_cap_applied` is `sections < needed` for a projection the cap
+    held below demand; an override can also raise the count above the
+    qualified-instructor ceiling, which is the cap being reached from above.
+    Soft and off ceilings never cap, so their flag stays False.
+    """
+    ceiling = (assumptions.get("section_ceiling") or {}).get(course_id) or {}
+    if ceiling.get("mode", CEILING_HARD) != CEILING_HARD:
+        return False
+    needed = int(ceiling.get("sections_needed") or 0)
+    cap = ceiling.get("cap")
+    if cap is None:
+        cap = ((assumptions.get("instructor_capacity") or {}).get(course_id) or {}).get("value")
+    return sections < needed or sections > int(cap or 0)
+
+
 def override_projection(
     session: Session,
     projection_version_id: uuid.UUID,
@@ -566,7 +597,8 @@ def override_projection(
 
     The Registrar's reason is required and audited. Demand stays what the
     projection found; the unmet figures are re-derived from the pinned number of
-    sections, so a new version never carries stale unmet numbers.
+    sections, so a new version never carries stale unmet numbers, and
+    `instructor_cap_applied` is recomputed for the overridden count.
     """
     if sections < 0:
         raise ValueError(f"sections cannot be negative, got {sections}")
@@ -581,6 +613,9 @@ def override_projection(
     previous_sections = course["sections"]
     course["sections"] = sections
     course["overridden"] = True
+    course["instructor_cap_applied"] = _override_instructor_cap_applied(
+        course_id, payload.get("assumptions") or {}, sections
+    )
     capacity = (
         ((payload.get("assumptions") or {}).get("section_capacity") or {}).get(course_id) or {}
     )

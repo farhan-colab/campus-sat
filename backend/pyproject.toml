@@ -35,3 +35,9 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q"
+# The FastAPI TestClient's own httpx import emits a Starlette deprecation
+# warning on every test session; it is accepted test-harness noise, so keep the
+# reported output pristine (T1-11).
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:starlette.exceptions.StarletteDeprecationWarning",
+]

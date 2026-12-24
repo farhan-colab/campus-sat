@@ -541,6 +541,70 @@ def test_a_failing_run_is_recorded_failed_not_left_running(
     assert view["diagnostic"] is None
 
 
+def test_unknown_kernel_status_is_recorded_failed_not_stored(
+    client, registrar, snapshot, setup, projection, run_worker_once, monkeypatch
+):
+    """A kernel status outside the job states fails the job instead of the poll."""
+    from campus_sat.solver import job_runner
+
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    real_solve = job_runner.solve
+
+    def unknown_status_kernel(inp):
+        return real_solve(inp).model_copy(update={"status": "BOGUS"})
+
+    monkeypatch.setattr(job_runner, "solve", unknown_status_kernel)
+    run_worker_once()
+
+    view = poll(client, job_id)
+    assert view["status"] == "FAILED"
+    assert "unknown status" in view["error"]
+    assert "BOGUS" in view["error"]
+    assert view["best_so_far"] is None
+
+
+def test_finish_audit_records_the_observed_before_status(
+    client,
+    registrar,
+    snapshot,
+    setup,
+    projection,
+    run_worker_once,
+    session_factory,
+    monkeypatch,
+    audit_rows,
+):
+    import uuid
+
+    from sqlalchemy import update
+
+    from campus_sat.solver import job_runner
+    from campus_sat.solver.job_models import SolveJob, SolveJobStatus
+
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    real_solve = job_runner.solve
+
+    def solve_then_change_row(inp):
+        output = real_solve(inp)
+        # Another actor moves the row while CP-SAT is working: the audit's
+        # `before` must be the status this worker observed, not a literal.
+        with session_factory() as other:
+            other.execute(
+                update(SolveJob)
+                .where(SolveJob.id == uuid.UUID(job_id))
+                .values(status=SolveJobStatus.QUEUED.value)
+            )
+            other.commit()
+        return output
+
+    monkeypatch.setattr(job_runner, "solve", solve_then_change_row)
+    run_worker_once()
+
+    entry = audit_rows.last("SOLVE_FINISHED")
+    assert entry.before == {"status": SolveJobStatus.QUEUED.value}
+    assert entry.after["status"] == SolveJobStatus.FEASIBLE.value
+
+
 def test_running_job_cancelled_while_solving_ends_cancelled_without_a_result(
     client,
     registrar,

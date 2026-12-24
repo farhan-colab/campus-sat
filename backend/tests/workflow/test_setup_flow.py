@@ -7,11 +7,14 @@ validator as the CSV import.
 
 from __future__ import annotations
 
-import pytest
+import time
 
+import pytest
+from sqlalchemy import select
+
+from campus_sat.db.models import SetupDraftRow
 from campus_sat.ib.contracts import CourseOfferingDTO, RoomDTO
 from campus_sat.ib.fake_ib import FakeIB
-from campus_sat.main import create_app
 from tests.fixtures.term_fixture import make_term_fixture
 
 
@@ -129,6 +132,24 @@ def test_faculty_contact_hour_limit_cannot_be_negative(client, registrar):
     assert "capacity" in reasons_of(resp)
 
 
+def test_faculty_without_contact_hour_limit_means_no_limit(client, registrar):
+    stored = put_draft(client, registrar, {"faculty": [{"id": "F1", "courses": ["CS101"]}]})
+    assert stored.status_code == 200, stored.text
+    draft = client.get("/api/setup/draft", headers=registrar.headers).json()
+    assert draft["faculty"] == [
+        {"id": "F1", "courses": ["CS101"], "contact_hour_limit": None}
+    ]
+
+    explicit_zero = put_draft(
+        client,
+        registrar,
+        {"faculty": [{"id": "F1", "courses": ["CS101"], "contact_hour_limit": 0}]},
+    )
+    assert explicit_zero.status_code == 200, explicit_zero.text
+    draft = client.get("/api/setup/draft", headers=registrar.headers).json()
+    assert draft["faculty"][0]["contact_hour_limit"] == 0
+
+
 def test_study_plan_must_cover_every_level(client, registrar, snapshot, term_fixture):
     resp = put_draft(
         client,
@@ -138,6 +159,68 @@ def test_study_plan_must_cover_every_level(client, registrar, snapshot, term_fix
     )
     reasons = reasons_of(resp)
     assert "level" in reasons and "2" in reasons
+
+
+def test_study_plan_levels_above_a_programme_count_are_rejected(
+    client, registrar, snapshot, term_fixture
+):
+    plan = {str(level): ["CS101"] for level in range(1, 5)} | {"5": ["CS101"]}
+    resp = put_draft(
+        client,
+        registrar,
+        {"study_plans": {"P1": plan}},
+        term_id=term_fixture.term_id,
+    )
+    reasons = reasons_of(resp)
+    assert "level 5" in reasons and "4" in reasons
+
+
+def test_unit_caps_need_a_finite_zero_bottom_band(client, registrar):
+    no_bottom = put_draft(
+        client, registrar, {"unit_caps": [{"min_cgpa": 1.0, "max_units": 18}]}
+    )
+    reasons = reasons_of(no_bottom)
+    assert "bottom" in reasons and "0.0" in reasons
+
+    good = put_draft(
+        client,
+        registrar,
+        {
+            "unit_caps": [
+                {"min_cgpa": 0.0, "max_units": 18},
+                {"min_cgpa": 3.5, "max_units": 21},
+            ]
+        },
+    )
+    assert good.status_code == 200, good.text
+
+    # httpx refuses to encode NaN JSON itself; send the raw body a client could.
+    non_finite = client.put(
+        "/api/setup/draft",
+        content=b'{"unit_caps": [{"min_cgpa": NaN, "max_units": 18}]}',
+        headers={**registrar.headers, "Content-Type": "application/json"},
+    )
+    assert "finite" in reasons_of(non_finite)
+
+
+def test_faculty_must_be_on_the_snapshot_roster(client, registrar, snapshot, term_fixture):
+    params = {"term_id": term_fixture.term_id}
+    unknown = put_draft(
+        client,
+        registrar,
+        {"faculty": [{"id": "F9", "courses": ["CS101"], "contact_hour_limit": 6}]},
+        **params,
+    )
+    reasons = reasons_of(unknown)
+    assert "F9" in reasons and "roster" in reasons
+
+    known = put_draft(
+        client,
+        registrar,
+        {"faculty": [{"id": "F1", "courses": ["CS101"], "contact_hour_limit": 6}]},
+        **params,
+    )
+    assert known.status_code == 200, known.text
 
 
 def test_building_programs_must_reference_known_programs(client, registrar, snapshot, term_fixture):
@@ -307,6 +390,55 @@ def test_draft_edit_is_audited(client, registrar, valid_setup, audit_rows):
     assert entry.after["partitions"]["building_campuses"] == {"B01": ["C01"]}
 
 
+def test_draft_updated_at_advances_on_each_save(client, registrar, valid_setup, session_factory):
+    assert put_draft(client, registrar, valid_setup).status_code == 200
+    with session_factory() as session:
+        first = session.scalar(select(SetupDraftRow)).updated_at
+    time.sleep(0.01)
+    changed = valid_setup | {"partitions": {"building_campuses": {"B01": ["C01", "C02"]}}}
+    assert put_draft(client, registrar, changed).status_code == 200
+    with session_factory() as session:
+        second = session.scalar(select(SetupDraftRow)).updated_at
+    assert second > first
+
+
+def test_un_pinned_save_keeps_the_draft_snapshot_pin(client, registrar, snapshot, term_fixture):
+    setup = {"faculty": [{"id": "F1", "courses": ["CS101"], "contact_hour_limit": 12}]}
+    pinned = put_draft(client, registrar, setup, term_id=term_fixture.term_id)
+    assert pinned.status_code == 200, pinned.text
+
+    # Saving again without naming a term or snapshot must not clear the pin.
+    un_pinned = put_draft(client, registrar, setup)
+    assert un_pinned.status_code == 200, un_pinned.text
+
+    published = client.post("/api/setup/publish", headers=registrar.headers)
+    assert published.status_code == 201, published.text
+    version = get_version(client, registrar, published.json()["setup_version_id"])
+    assert version["snapshot_id"] == snapshot["snapshot_id"]
+
+
+def test_reading_the_draft_reuses_the_row_it_loaded(
+    client, registrar, valid_setup, monkeypatch
+):
+    assert put_draft(client, registrar, valid_setup).status_code == 200
+
+    from campus_sat.setup import service as setup_service
+
+    real_get_draft = setup_service.get_draft
+    service_lookups: list[int] = []
+
+    def counting_get_draft(session):
+        service_lookups.append(1)
+        return real_get_draft(session)
+
+    # The route's own bound `get_draft` reads the row once; `draft_payload`
+    # must reuse that row instead of fetching it again through the service.
+    monkeypatch.setattr(setup_service, "get_draft", counting_get_draft)
+    resp = client.get("/api/setup/draft", headers=registrar.headers)
+    assert resp.status_code == 200, resp.text
+    assert service_lookups == []
+
+
 # --- CSV import ---------------------------------------------------------------
 
 
@@ -348,6 +480,41 @@ def test_csv_import_rejects_an_unrecognised_header(client, registrar, tmp_csv):
     body = resp.json()
     assert body["loaded"] == 0
     assert body["rejected"][0]["reason"]
+
+
+def test_csv_import_uses_the_drafts_stored_pin(
+    client, registrar, snapshot, term_fixture, tmp_csv
+):
+    setup = {"faculty": [{"id": "F1", "courses": ["CS101"], "contact_hour_limit": 12}]}
+    assert put_draft(client, registrar, setup, term_id=term_fixture.term_id).status_code == 200
+    resp = client.post(
+        "/api/setup/import",
+        files=tmp_csv("room,course_type\nZZZ-R9,CS\nB01-R1,CS\n"),
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["loaded"] == 1
+    assert body["rejected"][0]["row"] == 2
+    assert "ZZZ-R9" in body["rejected"][0]["reason"]
+
+
+def test_non_utf8_csv_upload_is_rejected_with_a_reason(client, registrar):
+    resp = client.post(
+        "/api/setup/import",
+        files={"csv": ("setup.csv", b"\xff\xfe\x00not-utf8", "text/csv")},
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 422, resp.text
+    errors = resp.json()["errors"]
+    assert errors[0]["path"] == "csv"
+    assert "UTF-8" in errors[0]["reason"]
+
+
+def test_prefill_unknown_term_is_404(client, registrar):
+    resp = client.get("/api/setup/draft?term_id=NOPE", headers=registrar.headers)
+    assert resp.status_code == 404, resp.text
+    assert "NOPE" in resp.json()["detail"]
 
 
 # --- access control -----------------------------------------------------------

@@ -73,7 +73,9 @@ def test_snapshot_persists_normalised_rows_for_every_dataset(
     # The rows are also persisted relationally, keyed to the snapshot id.
     with session_factory() as session:
         stored = session.scalars(
-            select(SnapshotRow).where(SnapshotRow.snapshot_id == uuid.UUID(body["snapshot_id"]))
+            select(SnapshotRow)
+            .where(SnapshotRow.snapshot_id == uuid.UUID(body["snapshot_id"]))
+            .order_by(SnapshotRow.dataset, SnapshotRow.ordinal)
         ).all()
     by_dataset: dict[str, list[SnapshotRow]] = defaultdict(list)
     for row in stored:
@@ -117,8 +119,16 @@ def test_snapshot_reads_the_terms_sections_from_ib(
 
 
 def test_snapshot_is_immutable(client, registrar, term_fixture):
+    original_student_ids = [student.student_id for student in term_fixture.students]
     sid = create_snapshot_via_api(client, registrar, term_fixture.term_id)
+
+    # Mutate the live IB fixture in place: a new student, and the CS101 section's
+    # payload value changed. The frozen snapshot must keep the payload it stored.
     term_fixture.students.append(make_student())
+    cs101 = SectionKey(term_id=term_fixture.term_id, course_id="CS101", section="001")
+    term_fixture.sections[cs101] = SectionRecordDTO(
+        key=cs101, capacity=999, meeting_times=["CHANGED"]
+    )
     term_fixture.sections[
         SectionKey(term_id=term_fixture.term_id, course_id="PHY101", section="001")
     ] = SectionRecordDTO(
@@ -127,8 +137,14 @@ def test_snapshot_is_immutable(client, registrar, term_fixture):
     )
     again = client.get(f"/api/snapshots/{sid}", headers=registrar.headers).json()
     assert again["contents"]["students"] == len(term_fixture.students) - 1
-    assert len(again["contents"]["rows"]["students"]) == len(term_fixture.students) - 1
+    student_rows = again["contents"]["rows"]["students"]
+    assert len(student_rows) == len(original_student_ids)
+    assert [row["student_id"] for row in student_rows] == original_student_ids
+    assert all(row["student_id"] != term_fixture.students[-1].student_id for row in student_rows)
     assert len(again["contents"]["rows"]["sections"]) == 1
+    stored_section = again["contents"]["rows"]["sections"][0]
+    assert stored_section["capacity"] == 60
+    assert stored_section["meeting_times"] == ["MWF 09:00-09:50"]
 
 
 def test_snapshot_requires_capability(client, non_registrar):

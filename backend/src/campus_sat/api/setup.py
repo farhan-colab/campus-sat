@@ -85,9 +85,13 @@ def read_draft(
 ) -> dict:
     """The stored draft; with no draft yet, an empty one pre-filled from IB."""
     require_capability(actor, Capability.SETUP_EDIT)
-    if get_draft(session) is None:
-        return prefill(ib, term_id).to_payload()
-    return draft_payload(session)
+    row = get_draft(session)
+    if row is None:
+        try:
+            return prefill(ib, term_id).to_payload()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"unknown term {term_id!r}") from exc
+    return draft_payload(session, row)
 
 
 @router.put("/draft", response_model=None)
@@ -159,9 +163,22 @@ def import_setup(
     csv: UploadFile = File(..., description="Setup rows: room,course_type"),
     term_id: str | None = None,
     snapshot_id: uuid.UUID | None = None,
-) -> ImportResult:
+) -> ImportResult | JSONResponse:
     """Load the valid rows of a CSV; report every rejected row with its reason."""
     require_capability(actor, Capability.SETUP_EDIT)
-    text = csv.file.read().decode("utf-8-sig")
-    snapshot = _pinned(session, snapshot_id, term_id)
+    try:
+        text = csv.file.read().decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={
+                "errors": [
+                    {
+                        "path": "csv",
+                        "reason": f"the import file is not valid UTF-8: {exc}",
+                    }
+                ]
+            },
+        )
+    snapshot = _pinned(session, snapshot_id, term_id, draft=get_draft(session))
     return import_csv(session, text, actor, snapshot)

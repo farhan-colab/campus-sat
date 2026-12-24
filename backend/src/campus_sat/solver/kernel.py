@@ -245,8 +245,11 @@ class _Policy:
         drift rules are hard whenever the drift constraint is on (its `soft`
         kind prices moves, but the no-day-change rule and the window are hard),
         and every other family (the preference and spread families among them)
-        is hard exactly when its configuration runs it hard.
+        is hard exactly when its configuration runs it hard. `SECTION_EXACTLY_ONE`
+        is never relaxable: `_build` always enforces it and has no relaxed path.
         """
+        if family not in RELAXABLE_FAMILIES:
+            return False
         if family == CONTACT_HOURS:
             return self.contact_mode() == Hard
         if family == DRIFT_RULES:
@@ -1297,9 +1300,36 @@ def _courses(sections: Iterable[SectionRequirement]) -> list[str]:
     return seen
 
 
+def _validate_input(inp: SolveInput) -> None:
+    """Reject an input whose ids cannot unambiguously name what it places.
+
+    A duplicate section, room or faculty id would let one id name two rows and
+    silently collapse the kernel's lookups; a link naming a section outside
+    `inp.sections` would be silently ignored. Both are caller errors, raised as
+    `ValueError` naming the offending id rather than mis-scheduled.
+    """
+    for label, ids in (
+        ("section", [section.section_id for section in inp.sections]),
+        ("room", [room.room_id for room in inp.rooms]),
+        ("faculty", [faculty.faculty_id for faculty in inp.faculty]),
+    ):
+        seen: set[str] = set()
+        for item in ids:
+            if item in seen:
+                raise ValueError(f"duplicate {label} id {item!r}")
+            seen.add(item)
+    known_sections = {section.section_id for section in inp.sections}
+    for link in inp.links:
+        for section_id in link.section_ids:
+            if section_id not in known_sections:
+                raise ValueError(
+                    f"link names unknown section id {section_id!r}"
+                )
+
+
 def _structural_conflicts(inp: SolveInput) -> list[str]:
-    """Families that leave a section with no placement even fully relaxed."""
-    conflicts = [SECTION_EXACTLY_ONE]
+    """Relaxable families that leave a section with no placement when relaxed."""
+    conflicts: list[str] = []
     if not inp.rooms:
         conflicts.extend([ROOM_ELIGIBILITY, ROOM_CAPACITY])
     if not inp.faculty:
@@ -1464,15 +1494,20 @@ def _diagnose(inp: SolveInput, policy: _Policy) -> tuple[Diagnostic, list[Sectio
     """
     relaxable = tuple(family for family in RELAXABLE_FAMILIES if policy.family_is_relaxable(family))
     if not _is_feasible(inp, policy, frozenset(relaxable)):
-        conflicts = [
-            family for family in _structural_conflicts(inp) if policy.family_is_relaxable(family)
-        ] or [SECTION_EXACTLY_ONE]
+        structural = _structural_conflicts(inp)
+        conflicts = [family for family in structural if policy.family_is_relaxable(family)] or (
+            structural
+        )
         affected = list(inp.sections)
         return (
             Diagnostic(
                 conflicting_constraints=conflicts,
                 affected_courses=_courses(affected),
-                minimum_relaxations=[f"relax {name}" for name in conflicts],
+                minimum_relaxations=[
+                    f"relax {name}"
+                    for name in conflicts
+                    if policy.family_is_relaxable(name)
+                ],
             ),
             affected,
         )
@@ -1547,6 +1582,7 @@ def solve(
     same way.
     """
     started = time.perf_counter()
+    _validate_input(inp)
     policy = _Policy(config, inp)
     if not inp.sections:
         return SolveOutput(

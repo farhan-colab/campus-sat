@@ -276,6 +276,9 @@ def skipped_gates(
     projection can overstate demand while looking fully audited. Keys are
     `EligibilityGate` values:
 
+    - `REQUIREMENT`: the setup version has no study plan, or one of the
+      students' programmes has no study plan, so the requirement gate's plan
+      input is missing (progress rows alone may reject every student).
     - `PREREQUISITE`: the snapshot row carries no prerequisites (`[]` cannot be
       told apart from "IB did not publish them", so it is always disclosed).
     - `LEVEL`: the snapshot row carries no course level, so no student can be
@@ -284,6 +287,13 @@ def skipped_gates(
       students' CGPAs is covered by none.
     """
     skipped: dict[str, str] = {}
+    plans = setup.payload.get("study_plans") or {}
+    if not plans:
+        skipped[EligibilityGate.REQUIREMENT.value] = "setup has no study plan configured"
+    elif any(not study_plan(setup, student.program_id) for student in students):
+        skipped[EligibilityGate.REQUIREMENT.value] = (
+            "no study plan configured for every student's programme"
+        )
     if not course.prerequisites:
         skipped[EligibilityGate.PREREQUISITE.value] = "snapshot has no prerequisites"
     if course.level is None:

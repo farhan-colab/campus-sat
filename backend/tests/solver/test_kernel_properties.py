@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hypothesis.strategies as st
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 
 import campus_sat.solver.kernel as kernel
 from campus_sat.solver.kernel import (
@@ -19,6 +19,7 @@ from campus_sat.solver.kernel import (
     FACULTY_NO_OVERLAP,
     FACULTY_QUALIFICATION,
     ROOM_NO_OVERLAP,
+    SECTION_EXACTLY_ONE,
     solve,
 )
 from campus_sat.solver.models import (
@@ -40,7 +41,9 @@ ROOM_TYPES = ["LECTURE", "LAB"]
 
 #: Bounded so the property suite stays fast (each example may solve several
 #: CP-SAT models: the solve itself plus the infeasibility diagnostic pass).
-PROPERTY_SETTINGS = settings(max_examples=20, deadline=None)
+#: `derandomize=True` makes the example sequence reproducible run to run; the
+#: explicit `@example` pins add named instances on top.
+PROPERTY_SETTINGS = settings(max_examples=20, deadline=None, derandomize=True)
 
 
 # --- harness helpers ----------------------------------------------------------
@@ -219,8 +222,9 @@ def random_instance(draw) -> SolveInput:
                 unique_by=lambda section: section.section_id,
             )
         ):
-            # Overrides only raise enrollment: `room(id).allows(...)` then
-            # stays a safe over-approximation of what the kernel enforces.
+            # Overrides only raise enrollment, and the room check applies the
+            # override: `room(id).allows(...)` mirrors exactly what the kernel
+            # enforces, so it stays an exact check, not an over-approximation.
             overrides.append(
                 OverrideEnrollment(
                     section_id=section.section_id,
@@ -268,19 +272,59 @@ def random_instance(draw) -> SolveInput:
 # --- properties from the brief -------------------------------------------------
 
 
+def _placements_overlap(first, second) -> bool:
+    """Whether two placements meet at any common day and time point."""
+    if not set(first.days) & set(second.days):
+        return False
+    return first.start_min < second.end_min and second.start_min < first.end_min
+
+
 @given(random_instance())
 @PROPERTY_SETTINGS
+@example(small_instance())
 def test_emitted_schedule_never_violates_hard_constraints(instance):
     out = solve(instance)
     if out.status == "FEASIBLE":
         assert out.metrics.hard_violations == 0
-        for section, place in out.assignment.items():
-            assert instance.room(place.room_id).allows(section)
-            assert place.faculty_id in instance.qualified_for(section)
+        assert set(out.assignment) == {section.section_id for section in instance.sections}
+        for section_id, place in out.assignment.items():
+            assert instance.room(place.room_id).allows(section_id)
+            assert place.faculty_id in instance.qualified_for(section_id)
+
+        # Pairwise no-overlap: no two sections share a room or a faculty member
+        # at an overlapping time.
+        placements = list(out.assignment.items())
+        for index, (first_id, first) in enumerate(placements):
+            for second_id, second in placements[index + 1 :]:
+                if not _placements_overlap(first, second):
+                    continue
+                assert first.room_id != second.room_id, (first_id, second_id)
+                assert first.faculty_id != second.faculty_id, (first_id, second_id)
+
+        # Hard student pairs (not holding a Registrar-override section) never clash.
+        for student in instance.enrolled_students:
+            held = [
+                section_id
+                for section_id in dict.fromkeys(student.section_ids)
+                if section_id in out.assignment
+            ]
+            forced = set(student.override_sections)
+            for index, first_id in enumerate(held):
+                for second_id in held[index + 1 :]:
+                    if first_id in forced or second_id in forced:
+                        continue
+                    assert not _placements_overlap(
+                        out.assignment[first_id], out.assignment[second_id]
+                    ), (student.student_id, first_id, second_id)
 
 
 @given(random_instance())
 @PROPERTY_SETTINGS
+@example(
+    two_section_term(
+        faculty=[Faculty(faculty_id="F1", qualified_courses=["C1", "C2"], contact_hour_limit=1)]
+    )
+)
 def test_overloads_only_when_infeasible_without_them(instance):
     out = solve(instance)
     if out.metrics.overloads:
@@ -309,6 +353,43 @@ def test_failed_self_verification_raises_instead_of_reporting_infeasible(monkeyp
 
     with pytest.raises(RuntimeError, match="kernel emitted a schedule with 1 hard violations"):
         kernel.solve(small_instance())
+
+
+def test_duplicate_section_room_or_faculty_ids_are_rejected():
+    base = small_instance()
+    duplicate_section = base.model_copy(
+        update={"sections": [*base.sections, base.sections[0]]}
+    )
+    with pytest.raises(ValueError, match="duplicate section id 'S1'"):
+        solve(duplicate_section)
+
+    duplicate_room = base.model_copy(update={"rooms": [*base.rooms, base.rooms[0]]})
+    with pytest.raises(ValueError, match="duplicate room id 'R1'"):
+        solve(duplicate_room)
+
+    duplicate_faculty = base.model_copy(update={"faculty": [*base.faculty, base.faculty[0]]})
+    with pytest.raises(ValueError, match="duplicate faculty id 'F1'"):
+        solve(duplicate_faculty)
+
+
+def test_link_naming_an_unknown_section_is_rejected():
+    instance = small_instance().model_copy(
+        update={"links": [ComponentLink(section_ids=["S1", "NOPE"])]}
+    )
+    with pytest.raises(ValueError, match="unknown section id 'NOPE'"):
+        solve(instance)
+
+
+def test_structural_fallback_never_offers_to_relax_section_exactly_one():
+    no_rooms = small_instance().model_copy(update={"rooms": []})
+    out = solve(no_rooms)
+
+    assert out.status == "INFEASIBLE"
+    assert out.diagnostic.conflicting_constraints
+    assert SECTION_EXACTLY_ONE not in out.diagnostic.conflicting_constraints
+    assert all(
+        SECTION_EXACTLY_ONE not in relaxation for relaxation in out.diagnostic.minimum_relaxations
+    )
 
 
 # --- hard-constraint behaviour --------------------------------------------------
@@ -365,7 +446,7 @@ def test_holiday_day_and_unavailable_window_are_avoided():
     assert place.faculty_id == "F1"
 
 
-def test_linked_components_share_the_same_slot_pattern():
+def test_linked_components_share_one_cohort_slot():
     instance = SolveInput(
         term=TermGrid(
             days=["MON", "WED"], slots_per_day_minutes=[(480, 600), (600, 720)]
