@@ -108,8 +108,10 @@ class SolveRequest(BaseModel):
     #: Any string id naming the objective weights to use (the concrete
     #: profiles arrive in a later task); pinned and recorded verbatim.
     weight_profile_id: str
-    #: Optional constraint-configuration version id; pinned when given.
-    constraint_config_version_id: str | None = None
+    #: Optional constraint-configuration version id; pinned when given. A
+    #: published version id is a UUID, so a value that is not one is refused as
+    #: an invalid request (422) rather than looked up and reported missing (404).
+    constraint_config_version_id: uuid.UUID | None = None
 
     @field_validator("weight_profile_id")
     @classmethod
@@ -117,13 +119,6 @@ class SolveRequest(BaseModel):
         if not value.strip():
             raise ValueError("a weight profile id is required")
         return value.strip()
-
-    @field_validator("constraint_config_version_id")
-    @classmethod
-    def _config_id_is_not_blank_when_given(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("a constraint config version id cannot be blank")
-        return value.strip() if value is not None else None
 
 
 class PinnedVersions(BaseModel):

@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, status
 
 from campus_sat.api.deps import ActorDep, SessionDep
 from campus_sat.export.service import (
+    RollbackBaseMissing,
     RollbackHasNoPredecessor,
     RollbackNotCurrent,
     RollbackRequiresApproval,
@@ -111,6 +112,7 @@ def rollback_schedule_version(
     except (
         RollbackRequiresApproval,
         RollbackHasNoPredecessor,
+        RollbackBaseMissing,
         RollbackNotCurrent,
         ReoptimisationRequiresProjection,
         SnapshotNotFound,

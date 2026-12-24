@@ -93,6 +93,7 @@ from campus_sat.projection.engine import (
 )
 from campus_sat.rbac.capabilities import Actor
 from campus_sat.replay.report import (
+    CRITERIA_NAMES,
     DATA_SOURCE_FIXTURE,
     DATA_SOURCE_REAL,
     CriterionResult,
@@ -115,6 +116,7 @@ from campus_sat.schedule.exception_editor import (
 from campus_sat.schedule.impact import ImpactReport
 from campus_sat.schedule.options import apply_profile, generate_options
 from campus_sat.schedule.reexport import (
+    ReoptimisationInfeasible,
     build_local_inputs,
     build_reoptimisation_inputs,
     format_meeting_times,
@@ -176,6 +178,10 @@ SYNTHETIC_FIXTURE_SHA256 = "ba550f66f34bd735d54f9b86ddf539b518a206f2f2711333cafa
 
 class ReplayFailed(ValueError):
     """The replay could not complete the chain (no feasible schedule or option)."""
+
+
+class ReplayInputInvalid(ValueError):
+    """The uploaded dataset cannot feed the chain (missing term rows, wrong term)."""
 
 
 class ReplayRunStatus(StrEnum):
@@ -308,11 +314,13 @@ class ReplayDataset(BaseModel):
     def to_term_fixture(self) -> TermFixture:
         """The dataset's term rows as the fixture the IB port is built over."""
         if self.term is None:
-            raise ValueError(f"replay dataset for term {self.term_id!r} carries no term rows")
+            raise ReplayInputInvalid(
+                f"replay dataset for term {self.term_id!r} carries no term rows"
+            )
         payload = self.term
         term_id = str(payload.get("term_id") or "")
         if term_id != self.term_id:
-            raise ValueError(
+            raise ReplayInputInvalid(
                 f"replay dataset term_id {self.term_id!r} does not match its term rows "
                 f"({term_id!r})"
             )
@@ -320,7 +328,7 @@ class ReplayDataset(BaseModel):
         for row in payload.get("sections") or []:
             record = SectionRecordDTO.model_validate(row)
             if record.key.term_id != term_id:
-                raise ValueError(
+                raise ReplayInputInvalid(
                     f"section {record.key} in the replay dataset is not for term {term_id!r}"
                 )
             sections[record.key] = record
@@ -372,7 +380,9 @@ def dataset_sha256(dataset: ReplayDataset) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def data_source_verdict(dataset: ReplayDataset) -> tuple[str, str | None]:
+def data_source_verdict(
+    dataset: ReplayDataset, digest: str | None = None
+) -> tuple[str, str | None]:
     """What `dataset` verifiably is (`real` or `fixture`) and why it is not real.
 
     `real` is effective only when the dataset (a) declares `real`, (b) carries a
@@ -382,8 +392,12 @@ def data_source_verdict(dataset: ReplayDataset) -> tuple[str, str | None]:
     payload - with or without an attestation over its content - cannot sign a
     term off. Returns the effective source and the reason it is not real (`None`
     for a verified real dataset).
+
+    `digest` is the dataset's `dataset_sha256` when the caller has already read
+    it: the verdict is decided from that one digest, never a second hash of the
+    same content.
     """
-    digest = dataset_sha256(dataset)
+    digest = digest if digest is not None else dataset_sha256(dataset)
     if dataset.data_source != DATA_SOURCE_REAL:
         return DATA_SOURCE_FIXTURE, (
             f"dataset is declared {dataset.data_source!r}: synthetic fixture data is "
@@ -406,6 +420,19 @@ def data_source_verdict(dataset: ReplayDataset) -> tuple[str, str | None]:
     return DATA_SOURCE_REAL, None
 
 
+def evaluate_dataset_source(dataset: ReplayDataset) -> tuple[str, str, str | None]:
+    """`(digest, effective source, why not real)` - the dataset hashed once.
+
+    The API needs the verified source for the run row before `run_replay` starts,
+    and the pipeline needs the same digest and verdict for the report. Reading
+    them here and passing them in (`run_replay(..., dataset_source=...)`) keeps a
+    single hash of the uploaded content per replay.
+    """
+    digest = dataset_sha256(dataset)
+    source, blocker = data_source_verdict(dataset, digest)
+    return digest, source, blocker
+
+
 # --- the replay ---------------------------------------------------------------------
 
 
@@ -415,6 +442,8 @@ def run_replay(
     term_dataset: ReplayDataset,
     manual_baseline: ManualBaseline | None,
     actor: Actor,
+    *,
+    dataset_source: tuple[str, str, str | None] | None = None,
 ) -> ReplayReport:
     """Run the whole Phase 1 chain on `term_dataset`; return its acceptance report.
 
@@ -424,6 +453,11 @@ def run_replay(
     `ReplayFailed` when the term or dataset cannot yield a schedule to approve,
     and the validation errors of the services it runs (an invalid setup, an
     unknown weight profile).
+
+    `dataset_source` is `evaluate_dataset_source(term_dataset)` when the caller
+    has already hashed the dataset and read its verdict (the API records the
+    verified source on the run row before the chain starts): the content is
+    hashed once per replay, not twice.
     """
     replay_ib = term_dataset.adapter(ib)
     term_id = term_dataset.term_id
@@ -436,8 +470,9 @@ def run_replay(
 
     config = current_constraint_config(session)
     measurements: list[JobMeasurement] = []
-    dataset_digest = dataset_sha256(term_dataset)
-    effective_source, source_blocker = data_source_verdict(term_dataset)
+    if dataset_source is None:
+        dataset_source = evaluate_dataset_source(term_dataset)
+    dataset_digest, effective_source, source_blocker = dataset_source
 
     # 1. Snapshot 1 and the setup master data.
     snapshot1 = create_snapshot(
@@ -502,7 +537,15 @@ def run_replay(
     )
 
     # 5. Re-optimisation (Snapshot 2) and the weight-profile options comparison.
-    reoptimise(session, replay_ib, term_id, actor)
+    try:
+        reoptimise(session, replay_ib, term_id, actor)
+    except ReoptimisationInfeasible as exc:
+        # The term has no feasible schedule after Add/Drop: the replay cannot
+        # complete the chain, which is a ReplayFailed, not an uploaded-input
+        # validation error.
+        raise ReplayFailed(
+            f"the term has no feasible schedule after Add/Drop: {exc}"
+        ) from exc
     reoptimisation_inputs = build_reoptimisation_inputs(session, replay_ib, term_id, actor)
     measurements.append(
         _measure(
@@ -560,13 +603,15 @@ def run_replay(
     final_impact = ImpactReport.model_validate(final_version.impact_report or {})
     approved_overloads = _approved_overloads(session, final_version, config)
     effort, effort_criterion = _registrar_effort(measurements, manual_baseline)
-    criteria = [
-        _hard_violations_criterion(final_version, final_impact, export_summary),
-        _demand_matched_criterion(projection, final_version),
-        _no_silent_overloads_criterion(final_impact, approved_overloads),
-        effort_criterion,
-        _accepted_without_manual_edits_criterion(term_dataset.manual_edits, solver_gaps),
-    ]
+    criteria = _ordered_criteria(
+        [
+            _hard_violations_criterion(final_version, final_impact, export_summary),
+            _demand_matched_criterion(projection, final_version),
+            _no_silent_overloads_criterion(final_impact, approved_overloads),
+            effort_criterion,
+            _accepted_without_manual_edits_criterion(term_dataset.manual_edits, solver_gaps),
+        ]
+    )
     signoff_blocked = _signoff_blocked_reason(
         effective_source, source_blocker, manual_baseline, criteria
     )
@@ -747,6 +792,25 @@ def _approved_overloads(
 
 
 # --- the five criteria, in the report's order ---------------------------------------
+
+
+def _ordered_criteria(results: list[CriterionResult]) -> list[CriterionResult]:
+    """The criteria in the report's canonical order (`CRITERIA_NAMES`).
+
+    The criteria list is built from the evaluators' results by name, so the one
+    order the report can ever carry is `CRITERIA_NAMES`: a criterion missing from
+    the run, or one the names do not know, is a pipeline defect and raises
+    rather than being reported in an order the acceptance contract does not name.
+    """
+    by_name = {result.name: result for result in results}
+    missing = [name for name in CRITERIA_NAMES if name not in by_name]
+    unexpected = sorted(set(by_name) - set(CRITERIA_NAMES))
+    if missing or unexpected:
+        raise RuntimeError(
+            "replay criteria do not match CRITERIA_NAMES: "
+            f"missing {missing}, unexpected {unexpected}"
+        )
+    return [by_name[name] for name in CRITERIA_NAMES]
 
 
 def _hard_violations_criterion(

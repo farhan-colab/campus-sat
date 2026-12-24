@@ -405,7 +405,12 @@ def test_contact_hour_limit_flipped_hard_forbids_overload(
 
 
 def project_courses(
-    client, registrar, snapshot: dict, setup: dict, section_capacity: dict[str, int] | None = None
+    client,
+    registrar,
+    snapshot: dict,
+    setup: dict,
+    section_capacity: dict[str, int] | None = None,
+    instructor_capacity: dict[str, int] | None = None,
 ) -> tuple[dict[str, dict], dict]:
     """Create one projection version; its courses by id and its assumptions."""
     body: dict = {
@@ -414,6 +419,8 @@ def project_courses(
     }
     if section_capacity:
         body["section_capacity"] = section_capacity
+    if instructor_capacity:
+        body["instructor_capacity"] = instructor_capacity
     resp = client.post(
         f"/api/terms/{SOLVE_TERM_ID}/projections", json=body, headers=registrar.headers
     )
@@ -462,6 +469,42 @@ def test_section_ceiling_config_governs_the_projection(client, registrar, snapsh
     assert soft_assumptions["section_ceiling"]["CS101"]["penalty"] > 0.0
 
 
+def test_a_disabled_section_ceiling_records_the_instructor_capacity_it_ignored(
+    client, registrar, snapshot, setup
+):
+    """An explicit cap a disabled ceiling does not apply is disclosed, not dropped."""
+    publish(client, disable(get_config(client), "section_ceiling"))
+    courses, assumptions = project_courses(
+        client,
+        registrar,
+        snapshot,
+        setup,
+        section_capacity={"CS101": 3, "MATH101": 3},
+        instructor_capacity={"CS101": 1},
+    )
+    ceiling = assumptions["section_ceiling"]
+    assert ceiling["CS101"]["mode"] == "off"
+    assert ceiling["CS101"]["ignored_assumption"] == "instructor_capacity"
+    # Demand, not the ignored cap of one instructor: two sections are projected.
+    assert courses["CS101"]["sections"] == 2
+    # A course whose cap was never requested has no ignored assumption to note.
+    assert ceiling["MATH101"]["ignored_assumption"] is None
+
+
+def test_the_projection_audit_records_the_constraint_configuration_it_read(
+    client, registrar, snapshot, setup, audit_rows
+):
+    project_courses(client, registrar, snapshot, setup)
+    assert audit_rows.last("PROJECTION_CREATED").after["constraint_config_version_id"] is None
+
+    published = publish(client, get_config(client))
+    project_courses(client, registrar, snapshot, setup)
+    assert (
+        audit_rows.last("PROJECTION_CREATED").after["constraint_config_version_id"]
+        == published["version_id"]
+    )
+
+
 def test_constraint_config_lists_the_frozen_taxonomy(client, registrar):
     resp = client.get("/api/config/constraints", headers=registrar.headers)
     assert resp.status_code == 200, resp.text
@@ -497,7 +540,7 @@ def test_invalid_configuration_is_rejected_with_a_reason(client, registrar):
     assert defs[0]["key"] in reasons_of(put_constraints(client, missing))
 
     negative = edit(defs, "faculty_time_preference", weight=-3)
-    assert "weight" in reasons_of(put_constraints(client, negative)).lower()
+    assert "must not be negative" in reasons_of(put_constraints(client, negative)).lower()
 
     fractional = edit(defs, "faculty_time_preference", weight=1.5)
     assert "whole number" in reasons_of(put_constraints(client, fractional)).lower()
@@ -506,10 +549,14 @@ def test_invalid_configuration_is_rejected_with_a_reason(client, registrar):
     assert put_constraints(client, bad_kind).status_code == 422
 
     unknown_param = set_param(defs, "drift.mystery_parameter", 1)
-    assert "mystery_parameter" in reasons_of(put_constraints(client, unknown_param))
+    assert "unknown parameter 'mystery_parameter'" in reasons_of(
+        put_constraints(client, unknown_param)
+    )
 
     negative_window = set_param(defs, "drift.same_day_window_minutes", -1)
-    assert "same_day_window_minutes" in reasons_of(put_constraints(client, negative_window))
+    assert "drift.same_day_window_minutes must be a whole number >= 0" in reasons_of(
+        put_constraints(client, negative_window)
+    )
 
     # Nothing invalid was stored: the draft is still the default configuration.
     stored = get_config(client)
@@ -549,6 +596,28 @@ def test_configured_effective_date_is_carried_on_the_publish(client, registrar):
         definition["effective_from"] == EFFECTIVE_DATE
         for definition in published["constraints"]
     )
+
+
+def test_a_future_dated_version_is_not_current_until_its_effective_date(
+    client, registrar, projection, run_worker_once
+):
+    """A version is pinned only once its `effective_from` has arrived."""
+    in_force = publish(client, get_config(client))
+    future = publish(client, set_effective_from(get_config(client), "2999-01-01"))
+    # Publication order numbers the versions: the future-dated one keeps its turn.
+    assert future["version"] == in_force["version"] + 1
+    assert future["effective_from"] == "2999-01-01"
+
+    body = client.get("/api/config/constraints", headers=registrar.headers).json()
+    assert body["current"]["version_id"] == in_force["version_id"]
+    assert {version["version_id"] for version in body["versions"]} == {
+        in_force["version_id"],
+        future["version_id"],
+    }
+
+    # A solve pins the version in force, not the future-dated one.
+    out = run_solve(client, registrar, run_worker_once, projection["projection_version_id"])
+    assert out.job["pinned"]["constraint_config_version_id"] == in_force["version_id"]
 
 
 def test_config_edits_require_setup_edit_capability_and_an_actor(
@@ -600,6 +669,18 @@ def test_solve_job_pins_the_published_constraint_config_version(
         headers=registrar.headers,
     )
     assert unknown.status_code == 404, unknown.text
+
+    # A config id that is not a UUID is an invalid request (422), not a missed lookup.
+    not_a_uuid = client.post(
+        "/api/solves",
+        json={
+            "projection_version_id": projection["projection_version_id"],
+            "weight_profile_id": "balanced",
+            "constraint_config_version_id": "not-a-version-id",
+        },
+        headers=registrar.headers,
+    )
+    assert not_a_uuid.status_code == 422, not_a_uuid.text
 
 
 # --- weight profiles: built-in defaults, editable and versioned ------------------------
@@ -673,13 +754,13 @@ def test_invalid_weight_profile_is_rejected(client, registrar):
     negative = put(
         [dict(base, weights={**base["weights"], "preference": -1})] + profiles[1:]
     )
-    assert reasons_of(negative)
+    assert "preference must not be negative" in reasons_of(negative)
 
     duplicate = put(profiles + [profiles[0]])
-    assert "twice" in reasons_of(duplicate).lower() or reasons_of(duplicate)
+    assert "is defined twice" in reasons_of(duplicate)
 
     blank = put([dict(base, id="   ")] + profiles[1:])
-    assert reasons_of(blank)
+    assert "a weight profile id is required" in reasons_of(blank)
 
 
 def test_configured_weight_profile_drives_the_options_comparison(client, registrar, reopt_ready):

@@ -329,7 +329,9 @@ def default_constraints() -> list[ConstraintDef]:
             statement=(
                 "After enrollment a section keeps its teaching days, and a start time "
                 "moves at most the same-day window inside its day; day and time moves "
-                "are penalised per enrolled student at the weights."
+                "are penalised per enrolled student at the weights. Run it hard to "
+                "enforce both rules (the same window still applies) instead of "
+                "pricing the moves."
             ),
             kind="soft",
             weight=1.0,
@@ -536,7 +538,9 @@ class ConstraintConfigVersionRow(Base):
 
     `effective_from` is the date from which the whole version is in force (the
     latest effective date among the constraints it configures); each constraint
-    also carries its own `effective_from`.
+    also carries its own `effective_from`. A version whose effective date is in
+    the future is recorded and listed in the history, and does not become the
+    current configuration (the one a solve pins) until that date arrives.
     """
 
     __tablename__ = "constraint_config_versions"
@@ -587,12 +591,46 @@ def constraint_audit_map(defs: Sequence[ConstraintDef]) -> dict[str, Any]:
 
 
 def current_constraint_config_version(session: Session) -> ConstraintConfigVersionRow | None:
-    """The most recently published configuration version, or None before any."""
+    """The latest published configuration version in force today, or None.
+
+    A version is in force from its `effective_from` date: a future-dated version
+    is published, recorded and visible in the version history, but it does not
+    become the configuration a solve pins until its effective date arrives.
+    Among the versions in force, the highest version number wins.
+    """
+    return session.scalar(
+        select(ConstraintConfigVersionRow)
+        .where(ConstraintConfigVersionRow.effective_from <= date.today())
+        .order_by(ConstraintConfigVersionRow.version.desc())
+        .limit(1)
+    )
+
+
+def latest_published_constraint_config_version(
+    session: Session,
+) -> ConstraintConfigVersionRow | None:
+    """The highest published version number, whether or not it is in force yet.
+
+    Version numbers record publication order, so the next version is numbered
+    after the highest one ever published: a future-dated version keeps its
+    number and is never reissued.
+    """
     return session.scalar(
         select(ConstraintConfigVersionRow)
         .order_by(ConstraintConfigVersionRow.version.desc())
         .limit(1)
     )
+
+
+def constraint_config_version_row(
+    session: Session, version_id: str | uuid.UUID
+) -> ConstraintConfigVersionRow | None:
+    """One published version row by its id, or None when there is none."""
+    try:
+        parsed = uuid.UUID(str(version_id))
+    except ValueError:
+        return None
+    return session.get(ConstraintConfigVersionRow, parsed)
 
 
 def current_constraint_config_version_id(session: Session) -> str | None:
@@ -682,7 +720,7 @@ def publish_constraint_config(
     if issues:
         raise ConstraintConfigRejected(issues)
 
-    latest = current_constraint_config_version(session)
+    latest = latest_published_constraint_config_version(session)
     version = ConstraintConfigVersionRow(
         id=uuid.uuid4(),
         version=(latest.version + 1) if latest else 1,
@@ -772,7 +810,11 @@ class ConstraintConfigVersionView(BaseModel):
 
 
 class ConstraintConfigView(BaseModel):
-    """The configuration screen: the draft being edited, the current version, history."""
+    """The configuration screen: the draft being edited, the current version, history.
+
+    `current` is the version in force today (its `effective_from` has arrived);
+    `versions` is every published version, newest first, future-dated included.
+    """
 
     constraints: list[ConstraintDef]
     current: ConstraintConfigVersionView | None = None

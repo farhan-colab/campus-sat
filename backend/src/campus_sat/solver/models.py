@@ -369,13 +369,15 @@ class SolveMetrics(_Model):
 
 
 class Diagnostic(_Model):
-    """Why no schedule exists: the conflict and the minimum way out of it."""
+    """Why no schedule exists: the conflict and one minimal way out of it."""
 
     #: Hard constraint families that conflict, e.g. "room_no_overlap".
     conflicting_constraints: list[str]
     #: Courses of the sections caught in the conflict.
     affected_courses: list[CourseId]
-    #: Relaxations, one per conflicting family, that make the term schedulable.
+    #: Relaxations, one per conflicting family, that make the term schedulable:
+    #: an irreducible (minimal) set - relaxing exactly these, and no fewer,
+    #: suffices - not necessarily one of minimum cardinality.
     minimum_relaxations: list[str]
 
 

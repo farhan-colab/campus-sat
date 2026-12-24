@@ -378,7 +378,8 @@ class _AdapterWithAnUnreadSection(_DelegatingIB):
     """An adapter whose section listing names a section its read omits.
 
     `section_keys` and `read_sections` are two calls and can disagree: the
-    listed section cannot be confirmed enrollment-free.
+    listed section cannot be confirmed enrollment-free. The read leaves the
+    listed section out explicitly, so the two calls disagree by construction.
     """
 
     def __init__(self, inner: FakeIB, unread: SectionKey) -> None:
@@ -389,9 +390,29 @@ class _AdapterWithAnUnreadSection(_DelegatingIB):
         return [*self.inner.section_keys(term_id), self.unread]
 
     def read_sections(self, term_id: str, keys: list[SectionKey]):
-        records = self.inner.read_sections(term_id, keys)
-        records.pop(self.unread, None)
-        return records
+        return {
+            key: record
+            for key, record in self.inner.read_sections(term_id, keys).items()
+            if key != self.unread
+        }
+
+
+class _RaisingIB(_DelegatingIB):
+    """An adapter whose PeopleSoft read raises: a broken IB call in re-validation."""
+
+    def __init__(self, inner: FakeIB, *, on: str) -> None:
+        super().__init__(inner)
+        self.on = on
+
+    def section_keys(self, term_id: str) -> list[SectionKey]:
+        if self.on == "section_keys":
+            raise RuntimeError("PeopleSoft section listing failed")
+        return self.inner.section_keys(term_id)
+
+    def read_sections(self, term_id: str, keys: list[SectionKey]):
+        if self.on == "read_sections":
+            raise RuntimeError("PeopleSoft section read failed")
+        return self.inner.read_sections(term_id, keys)
 
 
 def export_via(ib, session_factory, actors, registrar: Actor, version) -> dict:
@@ -622,6 +643,32 @@ def test_a_stale_section_that_was_not_read_is_never_deleted(
     assert batch["outcomes"][unread] == "FAILED"
     assert "cannot confirm" in batch["reasons"][section_ref(unread)]
     assert adapter.deletion_requests == []
+
+
+@pytest.mark.parametrize("on", ["section_keys", "read_sections"])
+def test_a_broken_peoplesoft_read_is_recorded_as_a_failed_batch(
+    on, registrar, approved_version, fake_ib, session_factory, actors, audit_rows
+):
+    """A read that raises during re-validation is a batch, not a 500."""
+    adapter = _RaisingIB(fake_ib, on=on)
+    batch = export_via(adapter, session_factory, actors, registrar, approved_version)
+
+    assert set(batch["outcomes"]) == set(approved_version.sections)
+    assert all(outcome == "FAILED" for outcome in batch["outcomes"].values())
+    assert all("PeopleSoft read failed" in reason for reason in batch["reasons"].values())
+    assert fake_ib.writes == []  # nothing was written after the failed read
+    entry = audit_rows.last("EXPORT_RUN")
+    assert entry.after["failure_reason"].startswith("PeopleSoft read failed")
+    assert entry.after["summary"]["FAILED"] == len(approved_version.sections)
+    assert fake_ib.seed.sections  # PeopleSoft is untouched
+
+
+def test_fake_ib_read_sections_returns_copies_not_the_fixture(fake_ib):
+    key = section_key(TERM_ID, "CHEM-101", "001")
+    record = fake_ib.read_sections(TERM_ID, [key])[key]
+    assert record is not fake_ib.seed.sections[key]
+    record.meeting_times.append("TAMPERED 09:00-10:00")
+    assert fake_ib.seed.sections[key].meeting_times == ["MWF 09:00-09:50"]
 
 
 def test_a_removal_is_idempotent_without_section_key_reporting(

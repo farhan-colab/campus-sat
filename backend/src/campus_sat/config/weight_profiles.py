@@ -170,7 +170,10 @@ def allows_overload(profile: WeightProfile) -> bool:
     contact-hour limit hard, so a term that needs an overload is infeasible for
     this profile.
     """
-    return bool(_whole_number(profile, OVERLOAD_ALLOWED_KEY, profile.weight(OVERLOAD_ALLOWED_KEY, 1)))
+    allowed = _whole_number(
+        profile, OVERLOAD_ALLOWED_KEY, profile.weight(OVERLOAD_ALLOWED_KEY, 1)
+    )
+    return bool(allowed)
 
 
 # --- validation ---------------------------------------------------------------------

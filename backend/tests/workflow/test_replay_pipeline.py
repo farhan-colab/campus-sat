@@ -524,6 +524,96 @@ def test_the_pipeline_warms_the_solver_up_before_measuring(
     assert report["warmup_seconds"] > 0
 
 
+# --- the report's contract: criteria order, gap severity, failed runs ---------------
+
+
+def test_the_report_lists_the_canonical_criteria_names_in_order(client, registrar, replay_fixture):
+    from campus_sat.replay.report import CRITERIA_NAMES
+
+    report = poll(client, start_replay(client, registrar, replay_fixture.files))
+    assert tuple(criterion.name for criterion in report["criteria"]) == CRITERIA_NAMES
+
+
+def test_gap_severity_counts_only_unresolved_override_exceptions():
+    """A resolved override pair is a checked, clear pair: it is not a medium gap."""
+    from campus_sat.replay.report import (
+        GAP_SEVERITY_LOW,
+        GAP_SEVERITY_MEDIUM,
+        gap_severity,
+    )
+
+    resolved = {
+        "hard_feasible": True,
+        "overloads": [],
+        "unmet": [],
+        "exceptions": [{"student_id": "S77", "sections": ["A", "B"], "resolved": True}],
+    }
+    unresolved = {
+        **resolved,
+        "exceptions": [{"student_id": "S77", "sections": ["A", "B"], "resolved": False}],
+    }
+    overloaded = {**resolved, "overloads": [{"faculty_id": "F1", "excess_hours": 1.0}]}
+
+    assert gap_severity(resolved) == GAP_SEVERITY_LOW
+    assert gap_severity(unresolved) == GAP_SEVERITY_MEDIUM
+    assert gap_severity(overloaded) == GAP_SEVERITY_MEDIUM
+
+
+def test_a_failed_replay_is_audited_and_the_open_read_does_not_leak_it(
+    client, registrar, replay_fixture, audit_rows, monkeypatch
+):
+    """A failed replay is audited (`REPLAY_FAILED`); the open read shows no internals."""
+    secret = "internal secret detail 4711"
+
+    def explode(*args, **kwargs):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(replay_api, "run_replay", explode)
+    resp = client.post("/api/replay", files=replay_fixture.files, headers=registrar.headers)
+    assert resp.status_code == 500, resp.text
+    assert secret in resp.json()["detail"]  # the Registrar who ran it sees the failure
+
+    entry = audit_rows.last("REPLAY_FAILED")
+    assert entry.entity == "replay_run"
+    assert entry.actor_id == registrar.actor_id
+    assert entry.after["status"] == ReplayRunStatus.FAILED.value
+    assert entry.after["error"] == f"RuntimeError: {secret}"
+
+    read = client.get(f"/api/replay/{entry.entity_id}")
+    assert read.status_code == 409, read.text
+    detail = read.json()["detail"]
+    assert "FAILED" in detail
+    assert secret not in detail  # the open read discloses no internal detail
+    assert "RuntimeError" not in detail
+    assert entry.entity_id in detail
+
+
+def test_a_vanished_replay_run_is_an_explicit_error_not_an_assertion(
+    client, registrar, replay_fixture, monkeypatch
+):
+    """The handler reports a disappeared run explicitly (an `assert` is stripped by -O)."""
+    from sqlalchemy import delete
+
+    from campus_sat.replay.report import ReplayReport
+
+    def disappear(session, ib, dataset, baseline, actor, **kwargs):
+        session.execute(delete(ReplayRun))
+        session.expunge_all()
+        session.commit()
+        return ReplayReport(
+            term_id=dataset.term_id,
+            data_source="fixture",
+            criteria=[],
+            time_to_optimal=[],
+            quality_by_profile={},
+        )
+
+    monkeypatch.setattr(replay_api, "run_replay", disappear)
+    resp = client.post("/api/replay", files=replay_fixture.files, headers=registrar.headers)
+    assert resp.status_code == 500, resp.text
+    assert "disappeared" in resp.json()["detail"]
+
+
 def test_the_budget_recommendation_records_the_run_that_drove_each_scale(
     client, registrar, replay_fixture
 ):

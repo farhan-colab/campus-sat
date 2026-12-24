@@ -12,9 +12,12 @@ canonical string form used for JSON keys (stored payloads, reconciliation
 reports), and `parse_section_ref` is its inverse.
 
 `ImpactReport` (defined in `schedule/impact.py` and re-exported here) is the
-report every proposal carries: the kernel's metrics (soft penalty, overloads,
-unmet demand, diagnostic, the Registrar-override enrolment exceptions resolved
-or unresolved) plus the diff-derived impact of the change (clashes created or
+report every proposal carries: the kernel's metrics (soft penalty, its
+itemised preference violations, overloads, `unplaced_sections` - the sections
+a solve could not place - the diagnostic and the Registrar-override enrolment
+exceptions resolved or unresolved), the pinned projection's `unmet_demand`
+(what the projection's projected sections cannot seat, which no solve
+produces), plus the diff-derived impact of the change (clashes created or
 resolved, students/faculty/rooms affected, utilisation, drift against the
 schedule it replaces). A proposal without an impact report cannot be approved.
 """

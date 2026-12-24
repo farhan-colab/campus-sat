@@ -38,12 +38,14 @@ from campus_sat.replay.pipeline import (
     ManualBaseline,
     ReplayDataset,
     ReplayFailed,
+    ReplayInputInvalid,
     ReplayRun,
     ReplayRunStatus,
-    data_source_verdict,
+    evaluate_dataset_source,
     run_replay,
 )
 from campus_sat.replay.report import ReplayReport
+from campus_sat.setup.service import SetupRejected
 
 router = APIRouter(prefix="/api", tags=["replay"])
 
@@ -82,15 +84,47 @@ def _json_body(upload: UploadFile, label: str) -> object:
         ) from exc
 
 
-def _mark_failed(session, replay_run_id: uuid.UUID, exc: Exception) -> None:
-    """Record a replay run that could not finish, with why (never left RUNNING)."""
+#: What the uploaded dataset can be rejected for: the replay inputs it carries are
+#: invalid (an unknown weight profile, a setup the setup rules refuse, term rows
+#: that do not belong to the term). Every other error is a failed run, not a bad
+#: request - an internal `ValueError` is never reported as "invalid replay input".
+INVALID_REPLAY_INPUT = (
+    UnknownWeightProfile,
+    SetupRejected,
+    ReplayInputInvalid,
+    ValidationError,
+)
+
+
+def _mark_failed(session, replay_run_id: uuid.UUID, actor, exc: Exception) -> None:
+    """Record a replay run that could not finish, with why (never left RUNNING).
+
+    The failure is written on the run row and audited `REPLAY_FAILED` against it,
+    so a failed acceptance replay is as reconstructible from the ledger as a
+    successful one (`REPLAY_RUN`).
+    """
     session.rollback()
     run = session.get(ReplayRun, replay_run_id)
     if run is None:  # pragma: no cover - the run row is committed before the chain
         return
+    before = {"status": run.status}
     run.status = ReplayRunStatus.FAILED.value
     run.error = f"{type(exc).__name__}: {exc}"
     run.completed_at = utcnow()
+    append_audit(
+        session,
+        actor=actor,
+        action="REPLAY_FAILED",
+        entity="replay_run",
+        entity_id=str(replay_run_id),
+        before=before,
+        after={
+            "replay_id": str(replay_run_id),
+            "term_id": run.term_id,
+            "status": run.status,
+            "error": run.error,
+        },
+    )
     session.commit()
 
 
@@ -126,12 +160,15 @@ def start_replay(
             detail=f"invalid replay input: {exc}",
         ) from exc
 
+    # The dataset is hashed once: this verdict feeds the run row, and the same
+    # digest and verdict are handed to the pipeline for the report.
+    dataset_source = evaluate_dataset_source(replay_dataset)
     run = ReplayRun(
         id=uuid.uuid4(),
         term_id=replay_dataset.term_id,
         # The verified source, not the declared string: a relabelled fixture
         # payload is recorded as what it is.
-        data_source=data_source_verdict(replay_dataset)[0],
+        data_source=dataset_source[1],
         status=ReplayRunStatus.RUNNING.value,
         created_by=actor.actor_id,
     )
@@ -140,26 +177,37 @@ def start_replay(
     replay_run_id = run.id
 
     try:
-        report = run_replay(session, ib, replay_dataset, manual_baseline, actor)
+        report = run_replay(
+            session,
+            ib,
+            replay_dataset,
+            manual_baseline,
+            actor,
+            dataset_source=dataset_source,
+        )
     except ReplayFailed as exc:
-        _mark_failed(session, replay_run_id, exc)
+        _mark_failed(session, replay_run_id, actor, exc)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except (UnknownWeightProfile, ValueError) as exc:
-        # A validation error, rejected setup, unknown profile or dataset/term
-        # mismatch: the uploaded replay inputs cannot run the chain.
-        _mark_failed(session, replay_run_id, exc)
+    except INVALID_REPLAY_INPUT as exc:
+        # An unknown profile, a setup its own rules refuse or term rows that do
+        # not belong to the term: the uploaded replay inputs cannot run the chain.
+        _mark_failed(session, replay_run_id, actor, exc)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
     except Exception as exc:  # a broken run is recorded, never left RUNNING
-        _mark_failed(session, replay_run_id, exc)
+        _mark_failed(session, replay_run_id, actor, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"replay {replay_run_id} failed: {type(exc).__name__}: {exc}",
         ) from exc
 
     run = session.get(ReplayRun, replay_run_id)
-    assert run is not None, "a committed replay run never disappears"
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"replay {replay_run_id} disappeared while it was running",
+        )
     run.status = ReplayRunStatus.COMPLETED.value
     run.report = report.model_dump(mode="json")
     run.error = None
@@ -199,15 +247,21 @@ def start_replay(
 
 @router.get("/replay/{replay_id}", response_model=ReplayReport)
 def read_replay(replay_id: uuid.UUID, session: SessionDep) -> ReplayReport:
-    """One replay run's acceptance report, as the run recorded it."""
+    """One replay run's acceptance report, as the run recorded it.
+
+    Reading is open, so a run that did not complete discloses only its state
+    (RUNNING or FAILED) - never the stored `error`, whose exception text is the
+    operator's internal detail. That detail stays on the run row and in the
+    audit ledger (`REPLAY_FAILED`), which needs `AUDIT_VIEW`.
+    """
     run = session.get(ReplayRun, replay_id)
     if run is None:
         raise HTTPException(
             status_code=404, detail=f"unknown replay {replay_id}"
         )
     if run.status != ReplayRunStatus.COMPLETED.value or run.report is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"replay {replay_id} is {run.status}: {run.error or 'no report'}",
-        )
+        detail = f"replay {replay_id} is {run.status}: no report was produced"
+        if run.status == ReplayRunStatus.FAILED.value:
+            detail += " (the operator's failure reason is in the audit ledger: REPLAY_FAILED)"
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
     return ReplayReport.model_validate(run.report)

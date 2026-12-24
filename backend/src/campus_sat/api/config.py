@@ -28,8 +28,8 @@ from campus_sat.config.constraint_config import (
     ConstraintConfigView,
     ConstraintDef,
     constraint_config_draft,
+    constraint_config_version_row,
     constraint_config_view,
-    current_constraint_config_version,
     publish_constraint_config,
     save_constraint_config_draft,
     to_version_view,
@@ -105,10 +105,16 @@ def publish_constraints(
     require_capability(actor, Capability.SETUP_EDIT)
     definitions = constraint_config_draft(session)
     try:
-        publish_constraint_config(session, definitions, actor)
+        published = publish_constraint_config(session, definitions, actor)
     except ConstraintConfigRejected as exc:
         return _rejected(exc.errors)
-    row = current_constraint_config_version(session)
+    # The row just published, not the version in force: a future-dated version
+    # is recorded now and only becomes current on its effective date.
+    row = (
+        constraint_config_version_row(session, published.version_id)
+        if published.version_id is not None
+        else None
+    )
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

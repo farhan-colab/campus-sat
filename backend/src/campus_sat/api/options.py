@@ -33,10 +33,17 @@ from campus_sat.schedule.exception_editor import (
     apply_exception_edit,
 )
 from campus_sat.schedule.impact import ImpactReport
-from campus_sat.schedule.options import ScheduleOption, generate_options
+from campus_sat.schedule.options import (
+    NoWeightProfilesSelected,
+    OptionSolveInconclusive,
+    ScheduleOption,
+    generate_options,
+)
 from campus_sat.schedule.reexport import (
     ReoptimisationRequiresApprovedSchedule,
     ReoptimisationRequiresProjection,
+    ReoptimisationUnknownTerm,
+    UnknownDayChangeSection,
 )
 from campus_sat.schedule.versions import ProposalNotFound
 from campus_sat.setup.service import SetupVersionNotFound
@@ -108,18 +115,23 @@ def compare_options(
             actor,
             allow_day_changes_for=request.allow_day_changes_for,
         )
-    except UnknownWeightProfile as exc:
+    except (
+        UnknownWeightProfile,
+        NoWeightProfilesSelected,
+        UnknownDayChangeSection,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
     except (
         ReoptimisationRequiresApprovedSchedule,
         ReoptimisationRequiresProjection,
+        OptionSolveInconclusive,
     ) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except (SetupVersionNotFound, SnapshotNotFound) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except KeyError as exc:
+    except ReoptimisationUnknownTerm as exc:
         raise HTTPException(status_code=404, detail=f"unknown term {term_id!r}") from exc
     return OptionsResponse(options=options)
 

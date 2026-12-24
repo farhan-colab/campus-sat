@@ -134,12 +134,19 @@ class FakeIB:
     def read_sections(
         self, term_id: str, keys: list[SectionKey]
     ) -> dict[SectionKey, SectionRecordDTO]:
+        """The fixture's record for each key, as a copy: callers cannot mutate the seed.
+
+        Every record handed back is a deep copy of what the fixture holds, so a
+        caller that edits a record (its `meeting_times` list included) changes
+        only its own read, never the PeopleSoft the fixture stands for.
+        """
         self._check_term(term_id)
         records: dict[SectionKey, SectionRecordDTO] = {}
         for key in keys:
             record = self.seed.sections.get(key)
             if record is None:
                 continue
+            record = record.model_copy(deep=True)
             if key in self.diverge_keys:
                 # Differs from the fixture (the snapshot expectation) in a field
                 # the schedule writes, so re-validation sees the divergence.

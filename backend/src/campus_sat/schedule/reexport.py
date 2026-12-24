@@ -6,6 +6,10 @@
    provisionally approved schedule the final one must stay close to. Its
    sections are re-optimised (in the same `(Term, Course, Section)` set), and
    each section's placement is the reference its drift is measured against.
+   Every meeting-time entry PeopleSoft holds for a section is read as one weekly
+   pattern, and a section whose meeting times name no single pattern has no
+   drift reference: it is named in the run's audit row
+   (`drift_reference_unmeasured`) rather than dropped silently.
 2. **Snapshot 2** is the term's latest `enrollment`-phase snapshot: a fresh pull
    after Add/Drop carrying the actual enrollments and the Registrar's override
    flags. When the term has none, one is pulled (and audited as any snapshot is).
@@ -18,17 +22,20 @@
    actual enrollment above it raises the requirement, so a section that outgrew
    its room is reseated. An enrollment that names no section cannot be
    attributed to a scheduled section, so it takes part in neither the seat count
-   nor the clash analysis. An enrollment flagged `override` is the Registrar's
-   force-enrolment: a pair of sections a student holds at once that includes one
-   is an explicit exception the kernel resolves or reports, never a clash
-   accepted as valid.
+   nor the clash analysis - and it is counted in the run's audit row
+   (`enrolments_unattributed`), never dropped in silence. An enrollment flagged
+   `override` is the Registrar's force-enrolment: a pair of sections a student
+   holds at once that includes one is an explicit exception the kernel resolves
+   or reports, never a clash accepted as valid.
 5. **Drift rules** (PRD §4): room and faculty change freely; a start time moves
    at most the configured same-day drift window (`drift.same_day_window_minutes`
    in the constraint configuration, 60 minutes by default) inside the same day;
    a day pattern changes only for the sections the Registrar listed in
-   `allow_day_changes_for`. The constraint configuration the term is
-   re-optimised under is read once (`ReoptimisationInputs.constraint_config`)
-   and passed to the kernel exactly as a solve job pins it.
+   `allow_day_changes_for`. A reference naming a section the term does not
+   schedule is refused (`UnknownDayChangeSection`), never echoed as if it
+   exempted something. The constraint configuration the term is re-optimised
+   under is read once (`ReoptimisationInputs.constraint_config`) and passed to
+   the kernel exactly as a solve job pins it.
 6. **The result** is an *unapproved* proposal: `PROPOSED` for the Registrar's
    approval, or `NEEDS_REGISTRAR_DECISION` when an override clash is left
    unresolved. An unsolvable term yields no proposal at all: it is audited and
@@ -96,6 +103,7 @@ from campus_sat.solver.models import (
     Placement,
     SectionRequirement,
     SolveInput,
+    SolveOutput,
     StudentEnrollment,
 )
 
@@ -115,6 +123,14 @@ class ReoptimisationRequiresProjection(LookupError):
 
 class ReoptimisationInfeasible(ValueError):
     """No schedule exists for the enrollment-phase inputs; the diagnostic says why."""
+
+
+class ReoptimisationUnknownTerm(LookupError):
+    """The IB port does not know a term that has an approved schedule."""
+
+
+class UnknownDayChangeSection(ValueError):
+    """`allow_day_changes_for` names a section the term does not schedule."""
 
 
 class ReoptimisationResult(BaseModel):
@@ -141,11 +157,13 @@ def _exempt_section_ids(
     """The kernel section ids the Registrar exempted from the no-day-change rule.
 
     A reference is the kernel section id (`CHEM-101-002`) or the canonical
-    `section_ref` (`T1|CHEM-101|002`); an id the term does not schedule is kept
-    as given, where it exempts nothing.
+    `section_ref` (`T1|CHEM-101|002`). A reference naming a section the term
+    does not schedule exempts nothing, so it is refused with
+    `UnknownDayChangeSection` rather than echoed as if it had been applied.
     """
     known = set(scheduled)
     exempt: list[str] = []
+    unknown: list[str] = []
     for reference in allow_day_changes_for:
         if reference in known:
             section_id = reference
@@ -153,8 +171,16 @@ def _exempt_section_ids(
             section_id = section_id_for(parse_section_ref(reference))
         else:
             section_id = reference
+        if section_id not in known:
+            unknown.append(reference)
+            continue
         if section_id not in exempt:
             exempt.append(section_id)
+    if unknown:
+        raise UnknownDayChangeSection(
+            "allow_day_changes_for names sections the term does not schedule: "
+            f"{sorted(set(unknown))}"
+        )
     return exempt
 
 
@@ -178,20 +204,40 @@ def _minutes(clock: str) -> int:
 
 
 def parse_meeting_times(meeting_times: list[str]) -> tuple[list[str], int, int] | None:
-    """The (days, start, end) of a section's first meeting-time entry.
+    """The (days, start, end) of a section's weekly meeting pattern.
 
-    Returns None when the entry does not name a day and a time range: such a
-    section has no placement to measure drift against.
+    Every entry PeopleSoft holds is read, never just the first: entries naming
+    the same daily window are one pattern (their days merged in order), so a
+    section whose two meeting days are listed separately keeps both. Returns
+    None when there is no entry, an entry does not name a day and a time range,
+    or two entries name different daily windows (a pattern no single placement
+    can express). Such a section has no placement to measure drift against, and
+    `reference_schedule` records it as unmeasured instead of dropping it.
     """
-    if not meeting_times:
+    days: list[str] = []
+    window: tuple[int, int] | None = None
+    for raw in meeting_times:
+        entry = raw.strip()
+        days_part, _, times_part = entry.partition(_MEETING_TIME_SEPARATOR)
+        start_clock, _, end_clock = times_part.partition(_TIME_SEPARATOR)
+        entry_days = [day.strip() for day in days_part.split(_DAY_SEPARATOR) if day.strip()]
+        if not entry_days or not start_clock or not end_clock:
+            return None
+        try:
+            entry_window = (_minutes(start_clock), _minutes(end_clock))
+        except ValueError:
+            return None
+        if entry_window[1] <= entry_window[0]:
+            return None
+        if window is not None and entry_window != window:
+            return None
+        window = entry_window
+        for day in entry_days:
+            if day not in days:
+                days.append(day)
+    if window is None:
         return None
-    entry = meeting_times[0].strip()
-    days_part, _, times_part = entry.partition(_MEETING_TIME_SEPARATOR)
-    start_clock, _, end_clock = times_part.partition(_TIME_SEPARATOR)
-    days = [day for day in days_part.split(_DAY_SEPARATOR) if day]
-    if not days or not start_clock or not end_clock:
-        return None
-    return days, _minutes(start_clock), _minutes(end_clock)
+    return days, window[0], window[1]
 
 
 # --- the drift reference and the sections it schedules ----------------------------
@@ -203,14 +249,17 @@ class ReferenceSchedule:
 
     `sections` are the kernel requirements (ids `"{course}-{section}"`),
     `placements` the placement each section holds (the drift reference),
-    `keys` the `(Term, Course, Section)` identity of each kernel section id and
-    `capacities` its approved seat count.
+    `keys` the `(Term, Course, Section)` identity of each kernel section id,
+    `capacities` its approved seat count and `unmeasured` the section ids whose
+    placement could not be read from PeopleSoft's meeting times (with why), so
+    a section without a drift reference is recorded, never silently dropped.
     """
 
     sections: list[SectionRequirement]
     placements: dict[str, Placement]
     keys: dict[str, SectionKey]
     capacities: dict[str, int]
+    unmeasured: dict[str, str]
 
 
 def reference_schedule(sections: Mapping[SectionKey, SectionWriteDTO]) -> ReferenceSchedule:
@@ -219,6 +268,7 @@ def reference_schedule(sections: Mapping[SectionKey, SectionWriteDTO]) -> Refere
     placements: dict[str, Placement] = {}
     keys: dict[str, SectionKey] = {}
     capacities: dict[str, int] = {}
+    unmeasured: dict[str, str] = {}
     for key, write in sections.items():
         section_id = section_id_for(key)
         keys[section_id] = key
@@ -235,7 +285,13 @@ def reference_schedule(sections: Mapping[SectionKey, SectionWriteDTO]) -> Refere
                 expected_enrollment=write.capacity,
             )
         )
-        if times is not None and write.room_id and write.faculty_id:
+        if times is None:
+            unmeasured[section_id] = (
+                "no meeting times: the section has no weekly pattern to measure drift against"
+                if not write.meeting_times
+                else "meeting times do not name one weekly day/time pattern"
+            )
+        elif write.room_id and write.faculty_id:
             placements[section_id] = Placement(
                 room_id=write.room_id,
                 faculty_id=write.faculty_id,
@@ -243,8 +299,14 @@ def reference_schedule(sections: Mapping[SectionKey, SectionWriteDTO]) -> Refere
                 start_min=times[1],
                 end_min=times[2],
             )
+        else:
+            unmeasured[section_id] = "no room or faculty placement to measure drift against"
     return ReferenceSchedule(
-        sections=requirements, placements=placements, keys=keys, capacities=capacities
+        sections=requirements,
+        placements=placements,
+        keys=keys,
+        capacities=capacities,
+        unmeasured=unmeasured,
     )
 
 
@@ -253,17 +315,20 @@ def reference_schedule(sections: Mapping[SectionKey, SectionWriteDTO]) -> Refere
 
 def _enrolment_inputs(
     snapshot: Snapshot, reference: ReferenceSchedule
-) -> tuple[list[OverrideEnrollment], list[StudentEnrollment]]:
-    """The seat-count overrides and the students' enrolled sections of Snapshot 2.
+) -> tuple[list[OverrideEnrollment], list[StudentEnrollment], int]:
+    """The seat-count overrides, the students' enrolled sections and the unattributed count.
 
     A seat count is raised above its approved capacity by an actual enrollment
     larger than it, never lowered. An enrollment naming no scheduled section is
-    attributed to none.
+    attributed to none and counted (returned as the third value), so a term's
+    unmatched enrolments are recorded in the audit row instead of dropped
+    silently.
     """
     rows = (snapshot.raw_payloads or {}).get("enrollments") or []
     enrolled: dict[str, set[str]] = {}
     forced: dict[str, set[str]] = {}
     counts: dict[str, int] = {}
+    unattributed = 0
     for row in rows:
         enrolment = EnrollmentDTO.model_validate(row)
         section_id = (
@@ -278,6 +343,7 @@ def _enrolment_inputs(
             else None
         )
         if section_id is None or section_id not in reference.keys:
+            unattributed += 1
             continue  # not attributable to a section the term schedules
         enrolled.setdefault(enrolment.student_id, set()).add(section_id)
         if enrolment.override:
@@ -297,7 +363,7 @@ def _enrolment_inputs(
         for section_id, count in sorted(counts.items())
         if count > reference.capacities.get(section_id, 0)
     ]
-    return overrides, students
+    return overrides, students, unattributed
 
 
 # --- lookups ----------------------------------------------------------------------
@@ -387,6 +453,8 @@ class ReoptimisationInputs:
     unmet_demand: list[UnmetDemand]
     #: The current published constraint configuration this pass reads (None: defaults).
     constraint_config: ConstraintConfig | None = None
+    #: Enrolments naming no section the schedule holds: counted, never dropped silently.
+    unattributed_enrolments: int = 0
 
 
 def _inputs_for(
@@ -403,7 +471,7 @@ def _inputs_for(
     config = current_constraint_config(session)
     reference = reference_schedule(sections)
     template = build_solve_input(snapshot, projection, setup, config=config)
-    overrides, students = _enrolment_inputs(snapshot, reference)
+    overrides, students, unattributed = _enrolment_inputs(snapshot, reference)
     exempt = _exempt_section_ids(allow_day_changes_for, reference.keys)
     solve_input = SolveInput(
         term=template.term,
@@ -432,6 +500,7 @@ def _inputs_for(
         room_buildings=room_buildings(snapshot),
         unmet_demand=projection_unmet_demand(projection.payload),
         constraint_config=config,
+        unattributed_enrolments=unattributed,
     )
 
 
@@ -448,8 +517,10 @@ def build_reoptimisation_inputs(
     The drift reference is the term's latest approved schedule version, and
     Snapshot 2 is its latest `enrollment`-phase snapshot, pulled now (audited as
     any snapshot is) when the term has none yet. Raises
-    `ReoptimisationRequiresApprovedSchedule` or `ReoptimisationRequiresProjection`
-    before any solve.
+    `ReoptimisationRequiresApprovedSchedule`, `ReoptimisationUnknownTerm` (the IB
+    port does not know a term that has an approved schedule),
+    `ReoptimisationRequiresProjection`, `UnknownDayChangeSection` or
+    `SnapshotNotFound` before any solve.
     """
     base = latest_approved_version(session, term_id)
     if base is None:
@@ -459,9 +530,17 @@ def build_reoptimisation_inputs(
     snapshot = latest_snapshot_for_term(session, term_id, phase=SnapshotPhase.ENROLLMENT)
     if snapshot is None:
         # Snapshot 2 has not been pulled yet: pull it now (audited as a snapshot).
-        snapshot = create_snapshot(
-            session, ib, term_id, actor, phase=SnapshotPhase.ENROLLMENT
-        )
+        # The IB port is the only thing consulted live here, so its unknown-term
+        # KeyError is the one KeyError read as "no such term"; every other
+        # KeyError is an internal fault and is left to surface.
+        try:
+            snapshot = create_snapshot(
+                session, ib, term_id, actor, phase=SnapshotPhase.ENROLLMENT
+            )
+        except KeyError as exc:
+            raise ReoptimisationUnknownTerm(
+                f"term {term_id!r} has an approved schedule but its IB term is unavailable"
+            ) from exc
     return _inputs_for(
         session,
         term_id,
@@ -520,7 +599,8 @@ def reoptimise(
 
     `allow_day_changes_for` names the sections the Registrar exempts from the
     no-day-change rule, as kernel section ids (`CHEM-101-002`) or canonical
-    section refs (`T1|CHEM-101|002`). Raises
+    section refs (`T1|CHEM-101|002`); a reference the term does not schedule is
+    refused (`UnknownDayChangeSection`), never echoed as if it applied. Raises
     `ReoptimisationRequiresApprovedSchedule`, `ReoptimisationRequiresProjection`
     or `ReoptimisationInfeasible` (audited) before any proposal exists.
     """
@@ -579,6 +659,8 @@ def reoptimise(
                 config.version_id if config is not None else None
             ),
             "drift": drift.model_dump(mode="json") if drift is not None else None,
+            "drift_reference_unmeasured": dict(reference.unmeasured),
+            "enrolments_unattributed": inputs.unattributed_enrolments,
             "resolved_exceptions": len(resolved),
             "unresolved_exceptions": len(unresolved),
         },
@@ -618,7 +700,7 @@ def proposed_assignment(
     return ScheduleAssignment(term_id=term_id, snapshot_id=snapshot_id, sections=sections)
 
 
-def diagnostic_detail(output) -> str:
+def diagnostic_detail(output: SolveOutput) -> str:
     """The kernel's diagnosis of an unsolvable term, as one line of its own data."""
     diagnostic = output.diagnostic
     if diagnostic is None:
@@ -631,7 +713,13 @@ def diagnostic_detail(output) -> str:
     )
 
 
-def _audit_infeasible(session, actor: Actor, term_id: str, snapshot, output) -> None:
+def _audit_infeasible(
+    session: Session,
+    actor: Actor,
+    term_id: str,
+    snapshot: Snapshot,
+    output: SolveOutput,
+) -> None:
     append_audit(
         session,
         actor=actor,

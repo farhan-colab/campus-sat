@@ -289,7 +289,13 @@ class _Policy:
         return self.drift_weight("day_change_per_student", DEFAULT_DAY_CHANGE)
 
     def drift_window(self) -> int:
-        """Minutes a start may move inside the same day (the config parameter wins)."""
+        """Minutes a start may move inside the same day (the config parameter wins).
+
+        The configured `drift.same_day_window_minutes` is the same-day window
+        whether the drift constraint is soft (a priced move inside it) or hard
+        (a forbidden move outside it): a hard drift rule keeps the reference day
+        and the window, it does not silently close the window to zero minutes.
+        """
         if self._config is None:
             # No configuration pinned: the input carries its own window (Phase 1's
             # 60 minutes by default, 0 in a hand-edit's fixed local re-solve).
@@ -297,8 +303,6 @@ class _Policy:
         mode = self.mode(DRIFT_CONFIG)
         if mode == Off:
             return self._inp_window
-        if mode == Hard:
-            return 0  # a hard drift rule keeps the reference start exactly
         return int(self.parameter(DRIFT_CONFIG, "same_day_window_minutes", self._inp_window))
 
     def overload_penalty(self) -> int:
@@ -1055,7 +1059,21 @@ def _verify(
 
     Only constraints the configuration runs hard are counted: a soft constraint
     is priced, not a hard violation, and an off (or not configured) one is not
-    enforced. A schedule the kernel presents as FEASIBLE must score 0 here.
+    enforced. The families checked here are the configured-hard ones:
+
+    - room capacity and room eligibility (room type), room no-overlap (one
+      section per room at a time), faculty qualification, faculty unavailability,
+      faculty no-overlap (one section per faculty member at a time);
+    - the term grid (teaching days, daily slots, holidays), lecture-lab linkage
+      (linked components share one cohort slot);
+    - student no-clash for every pair not holding a Registrar-override section
+      (an override pair is reported, not forbidden);
+    - `faculty_time_preference` and `time_spread` when configured hard (a
+      candidate on a non-preferred day, or a pair of consecutive teaching days);
+    - the drift rules while the drift constraint is on: no day change without a
+      Registrar exemption, and no start outside the configured same-day window.
+
+    A schedule the kernel presents as FEASIBLE must score 0 here.
     """
     policy = policy if policy is not None else _Policy(None, inp)
     room_capacity_hard = policy.mode(ROOM_CAPACITY_CONFIG) == Hard
@@ -1440,11 +1458,14 @@ def _family_participants(inp: SolveInput, family: str) -> set[str]:
         }
     if family == DRIFT_RULES:
         references = inp.drift_reference or {}
+        # Every section with a drift reference is caught by the drift rules: a
+        # day-change exemption (allow_day_changes_for) only lifts the
+        # no-day-change rule, it leaves the same-day start window in force, so
+        # an exempted section is a participant too.
         return {
             section.section_id
             for section in sections
             if section.section_id in references
-            and section.section_id not in inp.allow_day_changes_for
         }
     if family == CONTACT_HOURS:
         return {
@@ -1481,16 +1502,18 @@ def _affected_sections(inp: SolveInput, families: Iterable[str]) -> list[Section
 
 
 def _diagnose(inp: SolveInput, policy: _Policy) -> tuple[Diagnostic, list[SectionRequirement]]:
-    """A minimal-relaxation pass over the configured hard constraint families.
+    """A deletion-pass relaxation search over the configured hard families.
 
     Only families the configuration runs hard are relaxable: a soft constraint
     is a priced penalty and an off one is not enforced, so neither can be a
     hard conflict. If relaxing every configured-hard family still leaves a
     section unplaceable, the instance lacks a resource outright and the
-    structural conflicts are named. Otherwise a deletion pass finds a minimal
+    structural conflicts are named. Otherwise a deletion pass finds a *minimal*
     set of families whose relaxation makes the term schedulable: relaxing
-    exactly those, and no fewer, is the minimum relaxation, and they are the
-    conflicting constraints.
+    exactly those, and no fewer, suffices, and they are the conflicting
+    constraints. Minimal means irreducible, not minimum-cardinality - the
+    deletion pass keeps each family it cannot drop, so the reported
+    `minimum_relaxations` is one irreducible set, not the smallest one.
     """
     relaxable = tuple(family for family in RELAXABLE_FAMILIES if policy.family_is_relaxable(family))
     if not _is_feasible(inp, policy, frozenset(relaxable)):

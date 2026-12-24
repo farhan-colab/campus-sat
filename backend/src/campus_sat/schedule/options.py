@@ -26,7 +26,6 @@ import uuid
 from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, DateTime, String, Uuid
@@ -66,13 +65,22 @@ class ScheduleOptionStatus(StrEnum):
     INFEASIBLE = "INFEASIBLE"
 
 
+class NoWeightProfilesSelected(ValueError):
+    """An options comparison named no weight profile to compare."""
+
+
+class OptionSolveInconclusive(RuntimeError):
+    """A profile's solve neither produced a schedule nor diagnosed infeasibility."""
+
+
 class ScheduleOption(BaseModel):
     """One weight profile's option: its schedule, its impact, or its diagnosis.
 
     `option_id` identifies the option (the same profile over the same proposal
     always gets the same id). `proposal_id` is the unapproved proposal a feasible
     option materialised; an infeasible option has none and carries the kernel's
-    `diagnostic` instead.
+    `diagnostic` instead. `status` is the `ScheduleOptionStatus` value: only a
+    schedule the kernel returned or a diagnosis it proved yields an option.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -80,7 +88,7 @@ class ScheduleOption(BaseModel):
     option_id: uuid.UUID
     profile_id: str
     proposal_id: uuid.UUID | None = None
-    status: Literal["FEASIBLE", "INFEASIBLE"]
+    status: ScheduleOptionStatus
     impact: ImpactReport
     diagnostic: Diagnostic | None = None
 
@@ -124,10 +132,6 @@ class ScheduleOptionRow(Base):
     approved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     schedule_version_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
-
-    @property
-    def impact(self) -> ImpactReport:
-        return ImpactReport.model_validate(self.impact_report or {})
 
 
 def get_option(session: Session, option_id: uuid.UUID) -> ScheduleOptionRow:
@@ -191,15 +195,19 @@ def generate_options(
     Every profile solves the same pinned inputs (see
     `build_reoptimisation_inputs`): a term with no approved schedule or no
     projection raises there before any solve, and an unknown profile id raises
-    `UnknownWeightProfile` before the term is even read. Feasible profiles each
-    create an unapproved proposal; infeasible ones are returned in place. Every
-    option is recorded, so the one the Registrar approves can be named by id.
+    `UnknownWeightProfile` before the term is even read. Naming no profile at all
+    raises `NoWeightProfilesSelected`: an empty comparison is never reported as
+    an empty result. Feasible profiles each create an unapproved proposal;
+    infeasible ones are returned in place. Every option is recorded, so the one
+    the Registrar approves can be named by id.
     """
+    requested = list(dict.fromkeys(profile_ids))
+    if not requested:
+        raise NoWeightProfilesSelected(
+            "an options comparison needs at least one weight profile id"
+        )
     profiles_by_id = current_weight_profiles(session)
-    profiles = [
-        get_weight_profile(profile_id, profiles_by_id)
-        for profile_id in dict.fromkeys(profile_ids)
-    ]
+    profiles = [get_weight_profile(profile_id, profiles_by_id) for profile_id in requested]
     inputs = build_reoptimisation_inputs(
         session, ib, term_id, actor, allow_day_changes_for=allow_day_changes_for
     )
@@ -247,6 +255,11 @@ def generate_option(
     The profile's numbers replace the configured soft-objective weights for this
     one pass (`apply_profile`); the configured constraint on/off and hard/soft
     status still apply (`config` defaults to the inputs' pinned configuration).
+    Only the kernel's two decided verdicts yield an option - a schedule
+    (`FEASIBLE`) or a proved diagnosis (`INFEASIBLE`); anything else (a
+    `CANCELLED` solve, or `FEASIBLE` with no schedule) raises
+    `OptionSolveInconclusive` instead of being labelled infeasible with no
+    diagnosis.
     """
     solve_input = apply_profile(profile, inputs.solve_input)
     if config is None:
@@ -287,8 +300,17 @@ def generate_option(
             option_id=option_id_for(inputs.term_id, profile.id, proposal.id),
             profile_id=profile.id,
             proposal_id=proposal.id,
-            status="FEASIBLE",
+            status=ScheduleOptionStatus.FEASIBLE,
             impact=impact,
+        )
+
+    if output.status != "INFEASIBLE":
+        # A cancelled solve (or a FEASIBLE solve with no schedule) is not a
+        # diagnosis: labelling it INFEASIBLE would report an option the kernel
+        # never proved infeasible, with no diagnostic to show for it.
+        raise OptionSolveInconclusive(
+            f"weight profile {profile.id!r} solved to {output.status!r}: only a FEASIBLE "
+            "schedule or an INFEASIBLE diagnosis yields an option"
         )
 
     # No schedule for this profile: keep its diagnosis in place, create no proposal.
@@ -305,7 +327,7 @@ def generate_option(
         option_id=option_id_for(inputs.term_id, profile.id, None),
         profile_id=profile.id,
         proposal_id=None,
-        status="INFEASIBLE",
+        status=ScheduleOptionStatus.INFEASIBLE,
         impact=impact,
         diagnostic=output.diagnostic,
     )
@@ -335,6 +357,8 @@ def _audit_comparison(
                 if inputs.constraint_config is not None
                 else None
             ),
+            "drift_reference_unmeasured": dict(inputs.reference.unmeasured),
+            "enrolments_unattributed": inputs.unattributed_enrolments,
             "options": {
                 profile_id: {
                     "option_id": str(option.option_id),

@@ -242,9 +242,12 @@ def test_the_impact_report_diff_is_the_solver_assignment_against_the_provisional
     assert impact["rooms_affected"] == 1  # ... and the one room it meets in
     assert impact["section_count"] == 4
     assert impact["hard_violations"] == 0
-    # Utilisation is solver output over the rooms' available teaching minutes.
-    assert sum(impact["utilisation_by_building"].values()) >= 0
-    assert set(impact["utilisation_by_building"]) <= {"B01"}
+    # Utilisation is the share of B01's rooms' weekly teaching minutes the option
+    # uses: four one-hour meetings against 5 teaching days x 480 grid minutes per
+    # room, in four rooms of B01.
+    utilisation = impact["utilisation_by_building"]
+    assert set(utilisation) == {"B01"}
+    assert 0.0 < utilisation["B01"] < 1.0
 
 
 def test_the_profiles_choose_different_schedules_when_a_day_change_is_exempted(
@@ -302,6 +305,70 @@ def test_balanced_is_a_built_in_profile(client, registrar, snapshot2):
     options = generate(client, registrar, profile_ids=("balanced",))
     assert options["balanced"]["profile_id"] == "balanced"
     assert options["balanced"]["option_id"]
+
+
+# --- what a comparison refuses, and what it records ------------------------------
+
+
+def test_a_cancelled_profile_solve_is_refused_not_reported_as_infeasible(
+    client, registrar, snapshot2, monkeypatch
+):
+    """A solve with no schedule and no diagnosis is an error, not INFEASIBLE."""
+    from campus_sat.schedule import options as schedule_options
+    from campus_sat.solver.models import SolveMetrics, SolveOutput
+
+    cancelled = SolveOutput(
+        status="CANCELLED",
+        assignment=None,
+        metrics=SolveMetrics(hard_violations=0, soft_penalty=0.0, runtime_seconds=0.0),
+    )
+    monkeypatch.setattr(
+        schedule_options, "solve", lambda solve_input, config=None: cancelled
+    )
+    resp = client.post(
+        f"/api/terms/{TERM_ID}/options",
+        json={"profile_ids": ["least-disruption"]},
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert "'CANCELLED'" in detail  # the kernel's actual verdict is named
+    assert "options" not in resp.json()  # no option labelled INFEASIBLE is returned
+
+
+def test_an_empty_profile_selection_is_refused(client, registrar, snapshot2, session_factory):
+    from campus_sat.rbac.capabilities import Actor, Capability
+    from campus_sat.schedule.options import NoWeightProfilesSelected, generate_options
+
+    actor = Actor(
+        actor_id="registrar",
+        display_name="Registrar",
+        capabilities=frozenset(Capability),
+    )
+    with session_factory() as session:
+        with pytest.raises(NoWeightProfilesSelected):
+            generate_options(session, client.app.state.ib, TERM_ID, [], actor)
+
+    # The request model enforces the same rule at the API boundary.
+    resp = client.post(
+        f"/api/terms/{TERM_ID}/options",
+        json={"profile_ids": []},
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 422, resp.text
+
+
+def test_an_unknown_allow_day_changes_id_is_refused(client, registrar, snapshot2):
+    resp = client.post(
+        f"/api/terms/{TERM_ID}/options",
+        json={
+            "profile_ids": ["least-disruption"],
+            "allow_day_changes_for": ["CHEM-101-009"],
+        },
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 422, resp.text
+    assert "CHEM-101-009" in resp.json()["detail"]
 
 
 # --- the spec's unmet demand, carried from the projection ---------------------------

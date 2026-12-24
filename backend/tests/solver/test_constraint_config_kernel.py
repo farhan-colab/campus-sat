@@ -146,6 +146,29 @@ def test_a_config_window_takes_precedence_over_the_input_default():
     assert solve(instance, default_config()).status == "FEASIBLE"
 
 
+def test_hard_drift_keeps_the_configured_same_day_window():
+    """A hard drift rule enforces the window; it does not silently close it to 0."""
+    instance = drift_instance()  # 08:00 reference, 09:00 slot is 60 minutes away
+
+    # Hard drift with the default 60-minute window: the 09:00 start is inside the
+    # window, so the schedule exists and nothing is priced.
+    out = solve(instance, config_with(drift={"kind": "hard"}))
+    assert out.status == "FEASIBLE"
+    assert out.assignment["S1"].start_min == 540
+    assert out.metrics.hard_violations == 0
+    assert out.metrics.soft_penalty == 0.0
+
+    # A zero window configured hard pins the start: no schedule exists.
+    closed = solve(
+        instance,
+        config_with(
+            drift={"kind": "hard", "parameters": _drift_parameters(same_day_window_minutes=0)}
+        ),
+    )
+    assert closed.status == "INFEASIBLE"
+    assert closed.diagnostic.conflicting_constraints == ["drift_rules"]
+
+
 def test_faculty_time_preference_flipped_hard_is_diagnosed_as_itself():
     """A hard preference conflict names the preference family, not section_exactly_one.
 

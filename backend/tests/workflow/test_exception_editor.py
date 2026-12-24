@@ -316,3 +316,24 @@ def test_exception_edits_need_schedule_authority_and_an_existing_proposal(
         ).status_code
         == 404
     )
+
+
+def test_an_empty_edit_list_is_audited_before_it_is_refused(
+    registrar, approved_proposal, session_factory, audit_rows
+):
+    """The API refuses an empty edit list (422); the service records its own refusal."""
+    from campus_sat.schedule.exception_editor import (
+        ExceptionEditInvalid,
+        apply_exception_edit,
+    )
+
+    with session_factory() as session:
+        with pytest.raises(ExceptionEditInvalid):
+            apply_exception_edit(session, uuid.UUID(approved_proposal.id), [], registrar)
+
+    entry = audit_rows.last("EXCEPTION_EDIT_REJECTED")
+    assert entry.entity == "schedule_proposal"
+    assert entry.entity_id == approved_proposal.id
+    assert entry.after["edits"] == []
+    assert "at least one section edit" in entry.after["reason"]
+    assert entry.actor_id == registrar.actor_id

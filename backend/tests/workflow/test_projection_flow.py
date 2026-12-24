@@ -715,3 +715,16 @@ def test_projection_without_a_published_setup_is_404(client, registrar, snapshot
     )
     assert resp.status_code == 404, resp.text
     assert "setup" in resp.json()["detail"]
+
+
+def test_section_ceiling_without_a_taxonomy_entry_falls_back_to_the_hard_default(monkeypatch):
+    """A taxonomy that carried no `section_ceiling` key still enforces the ceiling."""
+    from campus_sat.projection import engine
+
+    monkeypatch.setattr(engine, "default_constraints", lambda: [])
+    assert engine._section_ceiling_policy(None) == (
+        engine.CEILING_HARD,
+        True,
+        "hard",
+        engine.DEFAULT_HARD_SOFT_WEIGHT,
+    )

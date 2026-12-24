@@ -229,10 +229,17 @@ def gap_severity(solver: Mapping) -> str:
 
     `high` when the edited schedule is not hard feasible for the kernel's own
     local check, `medium` when it is feasible but carries overloads, unplaced
-    sections or unresolved override exceptions, and `low` otherwise.
+    sections or *unresolved* Registrar-override exceptions, and `low` otherwise.
+    An override pair the kernel resolved is a checked, clear pair: only the
+    pairs left for the Registrar's decision make an edit a medium gap.
     """
     if solver.get("hard_feasible") is False:
         return GAP_SEVERITY_HIGH
-    if solver.get("overloads") or solver.get("unmet") or solver.get("exceptions"):
+    unresolved = [
+        exception
+        for exception in solver.get("exceptions") or ()
+        if isinstance(exception, Mapping) and not exception.get("resolved", True)
+    ]
+    if solver.get("overloads") or solver.get("unmet") or unresolved:
         return GAP_SEVERITY_MEDIUM
     return GAP_SEVERITY_LOW

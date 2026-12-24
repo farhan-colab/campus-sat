@@ -9,6 +9,8 @@ Polling needs no actor; submitting and cancelling do.
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 from campus_sat.ib.contracts import CourseOfferingDTO, FacultyDTO, ProgramDTO, RoomDTO
@@ -333,6 +335,27 @@ def test_submit_with_unknown_projection_is_404(client, registrar):
         headers=registrar.headers,
     )
     assert resp.status_code == 404
+
+
+def test_submit_with_a_pinned_row_that_is_gone_is_a_conflict(
+    client, registrar, snapshot, setup, projection, session_factory
+):
+    """A pinned snapshot that no longer exists is the same 409 the export routes answer."""
+    from campus_sat.db.models import Snapshot
+
+    with session_factory() as session:
+        session.delete(session.get(Snapshot, uuid.UUID(snapshot["snapshot_id"])))
+        session.commit()
+    resp = client.post(
+        "/api/solves",
+        json={
+            "projection_version_id": projection["projection_version_id"],
+            "weight_profile_id": "balanced",
+        },
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 409, resp.text
+    assert "pins a snapshot" in resp.json()["detail"]
 
 
 def test_polling_an_unknown_job_is_404(client):

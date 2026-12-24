@@ -27,6 +27,7 @@ from campus_sat.solver.models import (
     Faculty,
     Overload,
     OverrideEnrollment,
+    Placement,
     Room,
     SectionRequirement,
     SolveInput,
@@ -236,6 +237,44 @@ def random_instance(draw) -> SolveInput:
     if len(sections) >= 2 and draw(st.booleans()):
         links.append(ComponentLink(section_ids=[sections[0].section_id, sections[1].section_id]))
 
+    # Drift: some instances replace a schedule, so the day-change rule and the
+    # drift window are exercised alongside the enrolments. Each referenced
+    # section gets a placement on drawn teaching days at a drawn slot start, and
+    # some of them are exempted from the no-day-change rule (the window still
+    # applies to an exempted section).
+    drift_reference: dict[str, Placement] = {}
+    allow_day_changes: list[str] = []
+    if draw(st.booleans()):
+        for section in draw(
+            st.lists(
+                st.sampled_from(sections),
+                max_size=min(len(sections), 3),
+                unique_by=lambda section: section.section_id,
+            )
+        ):
+            meetings = min(section.meetings_per_week, len(days))
+            reference_days = sorted(
+                draw(
+                    st.lists(
+                        st.sampled_from(days),
+                        min_size=meetings,
+                        max_size=meetings,
+                        unique=True,
+                    )
+                ),
+                key=days.index,
+            )
+            start_min = draw(st.sampled_from(slots))[0]
+            drift_reference[section.section_id] = Placement(
+                room_id=draw(st.sampled_from(rooms)).room_id,
+                faculty_id=draw(st.sampled_from(faculty)).faculty_id,
+                days=reference_days,
+                start_min=start_min,
+                end_min=start_min + section.session_minutes,
+            )
+            if draw(st.booleans()):
+                allow_day_changes.append(section.section_id)
+
     # Enrolments (with Registrar-override flags) so the properties cover the
     # enrolled-student no-clash rule and the override decision variables too.
     enrolled_students: list[StudentEnrollment] = []
@@ -266,6 +305,8 @@ def random_instance(draw) -> SolveInput:
         links=links,
         overrides=overrides,
         enrolled_students=enrolled_students,
+        drift_reference=drift_reference or None,
+        allow_day_changes_for=allow_day_changes,
     )
 
 

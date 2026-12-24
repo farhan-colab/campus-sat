@@ -21,6 +21,8 @@ from campus_sat.schedule.reexport import (
     ReoptimisationRequiresApprovedSchedule,
     ReoptimisationRequiresProjection,
     ReoptimisationResult,
+    ReoptimisationUnknownTerm,
+    UnknownDayChangeSection,
     reoptimise,
 )
 from campus_sat.schedule.versions import (
@@ -74,9 +76,13 @@ def reoptimise_term(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ReoptimisationInfeasible as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except UnknownDayChangeSection as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
     except (SetupVersionNotFound, SnapshotNotFound) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except KeyError as exc:
+    except ReoptimisationUnknownTerm as exc:
         raise HTTPException(status_code=404, detail=f"unknown term {term_id!r}") from exc
 
 

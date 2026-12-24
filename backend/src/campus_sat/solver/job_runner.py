@@ -115,7 +115,8 @@ def submit_solve(session: Session, request: SolveRequest, actor: Actor) -> Solve
     The snapshot and setup version are the ones the projection pinned, so a
     solve always reads exactly the master data and projection it names. The
     constraint configuration pinned is the request's version when it names one
-    (validated to exist), else the current published version, else None (the
+    (validated to exist; a non-UUID id never reaches here - the request model
+    refuses it as 422), else the current published version, else None (the
     frozen default taxonomy). Raises `ProjectionVersionNotFound`,
     `SnapshotNotFound`, `SetupVersionNotFound` or `ConstraintConfigNotFound`
     when a pinned row is missing.
@@ -124,7 +125,11 @@ def submit_solve(session: Session, request: SolveRequest, actor: Actor) -> Solve
     snapshot = get_snapshot(session, projection.snapshot_id)
     setup = get_setup_version(session, projection.setup_version_id)
 
-    config_version_id = request.constraint_config_version_id
+    config_version_id = (
+        str(request.constraint_config_version_id)
+        if request.constraint_config_version_id is not None
+        else None
+    )
     if config_version_id is None:
         config_version_id = current_constraint_config_version_id(session)
     else:

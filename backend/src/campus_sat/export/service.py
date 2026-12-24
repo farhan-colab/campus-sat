@@ -78,6 +78,7 @@ from campus_sat.schedule.versions import (
     ScheduleAssignment,
     ScheduleProposal,
     ScheduleVersion,
+    ScheduleVersionNotFound,
     diff_assignments,
     export_stage,
     get_proposal,
@@ -306,6 +307,10 @@ class RollbackNotCurrent(ValueError):
     """The term's schedule has moved past this version."""
 
 
+class RollbackBaseMissing(ValueError):
+    """The version names a base version that no longer exists in the ledger."""
+
+
 def rollback(session: Session, schedule_version_id: uuid.UUID, actor: Actor) -> ScheduleProposal:
     """Propose the schedule `schedule_version_id` superseded, as a new proposal.
 
@@ -320,10 +325,11 @@ def rollback(session: Session, schedule_version_id: uuid.UUID, actor: Actor) -> 
     the pinned snapshot: when the schedule in force was exported after that
     picture was taken, the Registrar refreshes it before the rollback exports.
 
-    Raises `RollbackRequiresApproval`, `RollbackHasNoPredecessor` or
-    `RollbackNotCurrent` - and `ScheduleVersionNotFound` - before any proposal
-    exists, and the pinned-input errors a term without a projection or snapshot
-    raises (`ReoptimisationRequiresProjection`, `SnapshotNotFound`).
+    Raises `RollbackRequiresApproval`, `RollbackHasNoPredecessor`,
+    `RollbackBaseMissing` or `RollbackNotCurrent` - and `ScheduleVersionNotFound`
+    - before any proposal exists, and the pinned-input errors a term without a
+    projection or snapshot raises (`ReoptimisationRequiresProjection`,
+    `SnapshotNotFound`).
     """
     # Imported here: `schedule.reexport` imports this module's `create_proposal`.
     from campus_sat.schedule.reexport import latest_approved_version
@@ -338,7 +344,7 @@ def rollback(session: Session, schedule_version_id: uuid.UUID, actor: Actor) -> 
             f"schedule version {version.id} is the term's first approved schedule: "
             "there is no predecessor to roll back to"
         )
-    predecessor = get_schedule_version(session, version.base_version_id)
+    predecessor = _predecessor(session, version.id, version.base_version_id)
     current = latest_approved_version(session, version.term_id)
     if current is None or current.id != version.id:
         in_force = f"version {current.version} is" if current is not None else "there is none"
@@ -376,6 +382,24 @@ def rollback(session: Session, schedule_version_id: uuid.UUID, actor: Actor) -> 
     )
     session.commit()
     return proposal
+
+
+def _predecessor(
+    session: Session, version_id: uuid.UUID, base_version_id: uuid.UUID
+) -> ScheduleVersion:
+    """The approved schedule a version superseded, or `RollbackBaseMissing`.
+
+    The base version is a stored reference, not the caller's path parameter: a
+    base row that is gone is a conflict with what the ledger holds, never an
+    "unknown schedule version" blamed on the request.
+    """
+    try:
+        return get_schedule_version(session, base_version_id)
+    except ScheduleVersionNotFound as exc:
+        raise RollbackBaseMissing(
+            f"schedule version {version_id} names base version {base_version_id}, "
+            "which is not in the ledger: the schedule it superseded cannot be restored"
+        ) from exc
 
 
 def _rollback_snapshot_id(session: Session, version: ScheduleVersion) -> uuid.UUID | None:
@@ -440,7 +464,9 @@ def export_schedule(
 
     Raises `ScheduleVersionNotFound`, `ExportRequiresApproval` or
     `ExportRequiresSnapshot` (or `SnapshotNotFound` when the pinned snapshot row
-    is gone) before touching PeopleSoft at all.
+    is gone) before touching PeopleSoft at all. A PeopleSoft read that raises
+    during pre-export re-validation never escapes as a 500: it is recorded as a
+    batch whose every touched section is `FAILED` with the read's error.
     """
     version = get_schedule_version(session, schedule_version_id)
     _require_approved(session, version)
@@ -448,11 +474,14 @@ def export_schedule(
 
     term_id = version.term_id
     desired = version.sections
-    expected = expected_sections(snapshot, term_id)
+    expected = _expected_sections(snapshot, term_id)
     applied_before = _applied_keys(session, version.id)
 
-    touched = _ordered_keys(set(desired) | set(_people_soft_keys(ib, term_id, expected)))
-    current = ib.read_sections(term_id, touched)
+    try:
+        touched = _ordered_keys(set(desired) | set(_people_soft_keys(ib, term_id, expected)))
+        current = ib.read_sections(term_id, touched)
+    except Exception as exc:  # a broken PeopleSoft read is a recorded batch failure
+        return _record_read_failure(session, version, actor, desired, expected, exc)
     stale = [key for key in touched if key not in desired]
 
     divergence = _divergence(touched, desired, expected, current, applied_before)
@@ -541,7 +570,7 @@ def export_schedule(
 # --- export internals -------------------------------------------------------------
 
 
-def _require_approved(session: Session, version: ScheduleVersion) -> ScheduleProposal:
+def _require_approved(session: Session, version: ScheduleVersion) -> None:
     """Refuse a version without a recorded Registrar approval of its proposal."""
     if version.proposal_id is None or version.approved_by is None:
         raise ExportRequiresApproval(
@@ -552,7 +581,6 @@ def _require_approved(session: Session, version: ScheduleVersion) -> SchedulePro
         raise ExportRequiresApproval(
             f"schedule version {version.id} carries no approved proposal record"
         )
-    return proposal
 
 
 def _pinned_snapshot(session: Session, version: ScheduleVersion) -> Snapshot:
@@ -569,7 +597,9 @@ def _pinned_snapshot(session: Session, version: ScheduleVersion) -> Snapshot:
     return snapshot
 
 
-def expected_sections(snapshot: Snapshot, term_id: str) -> dict[SectionKey, SectionRecordDTO]:
+def _expected_sections(
+    snapshot: Snapshot, term_id: str
+) -> dict[SectionKey, SectionRecordDTO]:
     """The pinned snapshot's expected PeopleSoft record for every section of `term_id`."""
     records: dict[SectionKey, SectionRecordDTO] = {}
     for row in (snapshot.raw_payloads or {}).get("sections") or []:
@@ -722,6 +752,34 @@ def _adapter_results(
     ]
 
 
+def _record_read_failure(
+    session: Session,
+    version: ScheduleVersion,
+    actor: Actor,
+    desired: dict[SectionKey, SectionWriteDTO],
+    expected: dict[SectionKey, SectionRecordDTO],
+    exc: Exception,
+) -> ExportBatch:
+    """Record a pre-export read that raised, as a failed batch the Registrar can read.
+
+    A `section_keys`/`read_sections` call that raises is a failed re-validation,
+    not an unhandled 500: nothing was written, every touched section is `FAILED`
+    with the read's error, and the batch's `EXPORT_RUN` audit row carries the
+    same reason, so the abort is reconstructible from the ledger.
+    """
+    reason = f"PeopleSoft read failed: {type(exc).__name__}: {exc}"
+    keys = _ordered_keys(set(desired) | set(expected))
+    return _record_batch(
+        session,
+        version=version,
+        actor=actor,
+        outcomes={key: Outcome.FAILED for key in keys},
+        reasons={key: reason for key in keys},
+        aborted=False,
+        failure_reason=reason,
+    )
+
+
 def _record_batch(
     session: Session,
     *,
@@ -730,6 +788,7 @@ def _record_batch(
     outcomes: dict[SectionKey, Outcome],
     reasons: dict[SectionKey, str],
     aborted: bool,
+    failure_reason: str | None = None,
 ) -> ExportBatch:
     """Persist one export batch, its section rows and its `EXPORT_RUN` audit entry."""
     batch = ExportBatch(
@@ -765,6 +824,7 @@ def _record_batch(
             "approver": version.approved_by,
             "run_by": actor.actor_id,
             "aborted_for_divergence": aborted,
+            "failure_reason": failure_reason,
             "summary": summarise_outcomes(batch.outcomes),
             "outcomes": dict(batch.outcomes),
         },

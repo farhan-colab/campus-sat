@@ -471,6 +471,32 @@ def test_rollback_of_an_unapproved_version_is_refused(client, registrar, option,
     assert resp.status_code == 409, resp.text
 
 
+def test_a_missing_base_version_is_a_conflict_not_an_unknown_schedule_version(
+    client, registrar, option, session_factory
+):
+    """The base version is a stored reference: a missing one never blames the path."""
+    approved = approve(client, registrar, str(option.proposal_id))
+    version_id = uuid.UUID(approved["schedule_version_id"])
+    missing_base = uuid.uuid4()
+    with session_factory() as session:
+        version = session.get(ScheduleVersion, version_id)
+        version.base_version_id = missing_base
+        session.commit()
+    try:
+        resp = client.post(
+            f"/api/schedule-versions/{version_id}/rollback", headers=registrar.headers
+        )
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert str(missing_base) in detail
+        assert "unknown schedule version" not in detail  # never blames the path param
+    finally:
+        with session_factory() as session:
+            version = session.get(ScheduleVersion, version_id)
+            version.base_version_id = None
+            session.commit()
+
+
 def test_rollback_needs_schedule_approve_and_an_actor(
     client, registrar, non_registrar, approved_exported_v2
 ):

@@ -259,11 +259,14 @@ def apply_exception_edit(
     audits `EXCEPTION_EDIT_PROPOSED` against the target proposal. Raises
     `ProposalNotFound`, `ExceptionEditSectionNotFound`, `ExceptionEditInvalid`,
     or the input errors a term without a projection/snapshot raises - before any
-    proposal exists. An edit refused that way is audited `EXCEPTION_EDIT_REJECTED`.
+    proposal exists. Every refused edit is audited `EXCEPTION_EDIT_REJECTED`,
+    an empty edit list included.
     """
-    if not edits:
-        raise ExceptionEditInvalid("a hand edit needs at least one section edit")
     target = get_proposal(session, proposal_id)
+    if not edits:
+        exc = ExceptionEditInvalid("a hand edit needs at least one section edit")
+        _audit_rejected(session, actor, target, edits, exc)
+        raise exc
     current = target.assignment
 
     try:

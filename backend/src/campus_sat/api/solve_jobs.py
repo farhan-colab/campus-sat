@@ -44,13 +44,15 @@ def submit_solve_job(body: SolveRequest, session: SessionDep, actor: ActorDep) -
             status_code=404, detail=f"unknown projection version {body.projection_version_id}"
         ) from exc
     except SnapshotNotFound as exc:
+        # A pinned row that is gone is a conflict with the ledger, not an
+        # unknown resource: the same 409 the export routes answer with.
         raise HTTPException(
-            status_code=404,
+            status_code=status.HTTP_409_CONFLICT,
             detail=f"the projection pins a snapshot that does not exist: {exc}",
         ) from exc
     except SetupVersionNotFound as exc:
         raise HTTPException(
-            status_code=404,
+            status_code=status.HTTP_409_CONFLICT,
             detail=f"the projection pins a setup version that does not exist: {exc}",
         ) from exc
     except ConstraintConfigNotFound as exc:

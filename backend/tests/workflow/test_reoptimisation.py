@@ -62,16 +62,20 @@ class Planned:
     days: tuple[str, ...]
     start_min: int
     capacity: int = 6
+    #: The meeting-time entries as PeopleSoft holds them; empty builds one entry
+    #: for `days` starting at `start_min`.
+    meeting_times: tuple[str, ...] = ()
 
     def write(self, key: SectionKey) -> SectionWriteDTO:
+        times = list(self.meeting_times) or [
+            f"{','.join(self.days)} {_clock(self.start_min)}-{_clock(self.start_min + 60)}"
+        ]
         return SectionWriteDTO(
             key=key,
             capacity=self.capacity,
             faculty_id=self.faculty_id,
             room_id=self.room_id,
-            meeting_times=[
-                f"{','.join(self.days)} {_clock(self.start_min)}-{_clock(self.start_min + 60)}"
-            ],
+            meeting_times=times,
         )
 
 
@@ -375,7 +379,10 @@ def test_override_clash_imported_as_exception_not_valid(client, registrar, enrol
 def test_room_swap_resolves_clash_with_zero_time_drift(client, registrar, resolvable_clash_snapshot):
     result = reoptimise(client, registrar)
     assert result["drift"]["sections_moved"] == {}          # only rooms changed
-    assert all(e.resolved for e in result["resolved_exceptions"])
+    # The override pair is the one resolved exception, and nothing is left for
+    # the Registrar to decide: the pair itself is checked clear, not assumed.
+    assert [exception.student_id for exception in result["resolved_exceptions"]] == ["S77"]
+    assert result["unresolved_exceptions"] == []
 
 
 def test_no_day_pattern_change_without_exception(client, registrar, snapshot2):
@@ -385,8 +392,13 @@ def test_no_day_pattern_change_without_exception(client, registrar, snapshot2):
 
 
 def test_day_change_requires_explicit_registrar_exception(client, registrar, snapshot2):
-    resp = client.post("/api/terms/T1/reoptimise", json={"allow_day_changes_for": ["CHEM-101-002"]}, headers=registrar.headers)
-    assert get_proposal(client, resp.json()["proposal_id"]).drift.sections_moved["CHEM-101-002"] == DriftKind.DAY_CHANGE
+    resp = client.post(
+        f"/api/terms/{TERM_ID}/reoptimise",
+        json={"allow_day_changes_for": ["CHEM-101-002"]},
+        headers=registrar.headers,
+    )
+    proposal = get_proposal(client, resp.json()["proposal_id"])
+    assert proposal.drift.sections_moved["CHEM-101-002"] == DriftKind.DAY_CHANGE
 
 
 def test_unresolvable_clash_is_reported_for_decision(client, registrar, unresolvable_snapshot):
@@ -546,3 +558,92 @@ def test_an_approved_reoptimisation_exports_through_the_same_gate(client, regist
     assert exported.status_code == 201, exported.text
     assert exported.json()["summary"]["APPLIED"] == version["section_count"]
     assert exported.json()["summary"]["DIVERGED_SKIPPED"] == 0
+
+
+# --- the drift reference and the enrolments the inputs cannot attribute --------------
+
+
+def test_parse_meeting_times_reads_every_entry_and_refuses_what_it_cannot_read():
+    """Every meeting-time entry is read as one weekly pattern, never just the first."""
+    from campus_sat.schedule.reexport import parse_meeting_times
+
+    assert parse_meeting_times(["MON 08:00-09:00"]) == (["MON"], 480, 540)
+    # Entries naming the same daily window are one weekly pattern.
+    assert parse_meeting_times(["MON 08:00-09:00", "WED 08:00-09:00"]) == (
+        ["MON", "WED"],
+        480,
+        540,
+    )
+    # No entry, an entry with no time range, and two different windows cannot
+    # be read as one placement's pattern.
+    assert parse_meeting_times([]) is None
+    assert parse_meeting_times(["MWF 09:00"]) is None
+    assert parse_meeting_times(["MON 08:00-09:00", "WED 10:00-11:00"]) is None
+
+
+def test_a_section_whose_meeting_times_cannot_be_read_is_recorded_not_dropped(
+    client, registrar, session_factory, term_fixture, audit_rows
+):
+    """No drift reference for a section is named in the audit row, never silent."""
+    plan = provisional_plan()
+    unreadable = Planned(
+        "CHEM-101",
+        "002",
+        "R2",
+        "F2",
+        ("MON",),
+        480,
+        meeting_times=("MWF 09:00",),  # no time range: no weekly pattern
+    )
+    prepare(
+        session_factory,
+        client,
+        registrar,
+        term_fixture,
+        plan=(plan[0], unreadable, plan[2], plan[3]),
+        enrollments=[EnrollmentDTO(student_id="S-01", course_id="CHEM-101", section="001")],
+    )
+    result = reoptimise(client, registrar)
+
+    unmeasured = audit_rows.last("REOPTIMISATION_RUN").after["drift_reference_unmeasured"]
+    assert set(unmeasured) == {"CHEM-101-002"}
+    assert "weekly" in unmeasured["CHEM-101-002"]
+    # The section is still scheduled: it is recorded as unmeasured, not dropped.
+    assert "T1|CHEM-101|002" in get_proposal(client, result["proposal_id"]).sections
+
+
+def test_enrolments_naming_unscheduled_sections_are_counted_in_the_audit(
+    client, registrar, session_factory, term_fixture, audit_rows
+):
+    """An enrolment no section can be attributed to is counted, not dropped silently."""
+    prepare(
+        session_factory,
+        client,
+        registrar,
+        term_fixture,
+        plan=provisional_plan(),
+        enrollments=[
+            EnrollmentDTO(student_id="S-01", course_id="CHEM-101", section="001"),
+            EnrollmentDTO(student_id="S-02", course_id="CHEM-101", section="009"),
+            EnrollmentDTO(student_id="S-03", course_id="PHYS-999", section="001"),
+        ],
+    )
+    result = reoptimise(client, registrar)
+
+    after = audit_rows.last("REOPTIMISATION_RUN").after
+    assert after["enrolments_unattributed"] == 2
+    assert after["drift_reference_unmeasured"] == {}
+    assert result["proposal_id"]
+
+
+def test_an_allow_day_changes_id_the_term_does_not_schedule_is_rejected(
+    client, registrar, snapshot2
+):
+    """A section the term does not schedule is refused, not echoed as an exemption."""
+    resp = client.post(
+        f"/api/terms/{TERM_ID}/reoptimise",
+        json={"allow_day_changes_for": ["CHEM-101-009"]},
+        headers=registrar.headers,
+    )
+    assert resp.status_code == 422, resp.text
+    assert "CHEM-101-009" in resp.json()["detail"]

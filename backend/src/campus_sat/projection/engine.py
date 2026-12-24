@@ -42,7 +42,11 @@ from sqlalchemy.orm import Session
 
 from campus_sat.audit.history import record_section_event
 from campus_sat.audit.ledger import append_audit
-from campus_sat.config.constraint_config import ConstraintConfig, default_constraints
+from campus_sat.config.constraint_config import (
+    DEFAULT_HARD_SOFT_WEIGHT,
+    ConstraintConfig,
+    default_constraints,
+)
 from campus_sat.db.models import ProjectionVersion, SetupVersion, Snapshot
 from campus_sat.ib.contracts import (
     CourseOfferingDTO,
@@ -80,13 +84,18 @@ def _section_ceiling_policy(
 
     No pinned configuration (or one that leaves the key out) reads the frozen
     default taxonomy's hard ceiling, so a projection with no published
-    configuration behaves exactly as Phase 1 always did.
+    configuration behaves exactly as Phase 1 always did. A taxonomy that somehow
+    carries no `section_ceiling` entry at all still reads the hard default ceiling
+    rather than raising: the ceiling is never silently switched off.
     """
     definition = config.definition("section_ceiling") if config is not None else None
     if definition is None:
         definition = next(
-            entry for entry in default_constraints() if entry.key == "section_ceiling"
+            (entry for entry in default_constraints() if entry.key == "section_ceiling"),
+            None,
         )
+    if definition is None:  # pragma: no cover - the frozen taxonomy always carries the key
+        return CEILING_HARD, True, "hard", DEFAULT_HARD_SOFT_WEIGHT
     if not definition.enabled:
         mode = CEILING_OFF
     elif definition.kind == "soft":
@@ -239,9 +248,15 @@ def project(
     absent study plan) is disclosed in `gates_skipped`, per course.
 
     `config` is the published constraint configuration the projection reads:
-    the `section_ceiling` constraint's kind, enabled flag, weight and parameters
-    govern the instructor-cap ceiling (`None` reads the frozen default taxonomy,
-    whose hard ceiling is exactly the Phase 1 behaviour).
+    the `section_ceiling` constraint's kind, enabled flag and weight govern the
+    instructor-cap ceiling (`None` reads the frozen default taxonomy, whose hard
+    ceiling is exactly the Phase 1 behaviour). The constraint carries no
+    parameters the ceiling reads (they are recorded and validated, not consumed):
+    what a ceiling does is `kind` and `enabled`, and what an excess costs is
+    `weight`. A disabled ceiling applies no cap at all, and a per-request
+    `instructor_capacity` assumption it therefore did not use is recorded as
+    ignored (`assumptions["section_ceiling"][course_id]["ignored_assumption"]`),
+    never dropped in silence.
     """
     instructor_capacity = dict(instructor_capacity or {})
     section_capacity = dict(section_capacity or {})
@@ -320,6 +335,13 @@ def project(
             "weight": ceiling_weight,
             "cap": instructor_cap,
             "cap_source": instructor_assumption["source"],
+            # A disabled ceiling caps nothing, so an explicit per-request
+            # instructor capacity is recorded as an ignored assumption.
+            "ignored_assumption": (
+                "instructor_capacity"
+                if ceiling_mode == CEILING_OFF and course.course_id in instructor_capacity
+                else None
+            ),
             "sections_needed": needed,
             "sections_projected": sections,
             "excess_sections": excess,
@@ -518,6 +540,11 @@ def create_projection_version(
             "term_id": term_id,
             "snapshot_id": str(snapshot.id),
             "setup_version_id": str(setup.id),
+            # The constraint configuration the projection read, alongside the
+            # snapshot and setup it pinned: the ceiling's kind/enabled/weight.
+            "constraint_config_version_id": (
+                (result.assumptions or {}).get("constraint_config_version_id")
+            ),
             "courses": {course_id: course.sections for course_id, course in result.courses.items()},
         },
     )

@@ -14,7 +14,8 @@ pipeline loads the term rows through its IB port (a fixture-backed adapter) and
 runs the whole Phase 1 chain on them.
 
 `dataset.json` is the checked-in payload the smoke check uploads; the
-`test_dataset_json_matches_the_builder` test pins it to `dataset_payload()`.
+`test_the_checked_in_fixture_dataset_is_the_builder_output` test in
+`tests/workflow/test_replay_pipeline.py` pins it to `dataset_payload()`.
 """
 
 from __future__ import annotations
