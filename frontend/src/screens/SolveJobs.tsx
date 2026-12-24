@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from "react";
 
 import {
   cancelSolveJob,
+  createProposalFromSolve,
   errorMessage,
   getSolveJob,
   getWeightProfiles,
   submitSolve,
   TERMINAL_SOLVE_STATUSES,
   WEIGHT_PROFILES,
+  type ProposalView,
   type SolveJobView,
 } from "@/api/client";
 import { DiagnosticBlock } from "@/components/impact";
@@ -37,8 +39,10 @@ const POLL_MS = 2000;
 /**
  * Solve management: submit a solve job for one projection version, follow its
  * state, read the best-so-far schedule, the kernel's metrics and its diagnostic
- * for an infeasible term, and cancel it. No request runs the solver: the worker
- * does, and polling is how a job's progress is seen.
+ * for an infeasible term, and cancel it. A FEASIBLE result can also be turned
+ * into an unapproved provisional proposal (`POST /api/solves/{id}/proposal`),
+ * whose id the Registrar approves on the Approval screen. No request runs the
+ * solver: the worker does, and polling is how a job's progress is seen.
  */
 export function SolveJobs({ actorId }: { actorId: string }) {
   const [projectionVersionId, setProjectionVersionId] = useState("");
@@ -46,6 +50,9 @@ export function SolveJobs({ actorId }: { actorId: string }) {
   const [weightProfileId, setWeightProfileId] = useState(WEIGHT_PROFILES[0].id);
   const [jobId, setJobId] = useState("");
   const [job, setJob] = useState<SolveJobView | null>(null);
+  // The proposal last created from a job's result, tagged with the job it came
+  // from so a different polled job never shows a stale proposal id.
+  const [proposal, setProposal] = useState<{ jobId: string; view: ProposalView } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -133,6 +140,7 @@ export function SolveJobs({ actorId }: { actorId: string }) {
       });
       setJobId(accepted.job_id);
       setJob(null);
+      setProposal(null);
       setPolling(true);
     });
   }
@@ -152,7 +160,21 @@ export function SolveJobs({ actorId }: { actorId: string }) {
     });
   }
 
+  /** Turn the FEASIBLE job's result into an unapproved proposal; approval is separate. */
+  function createProposal() {
+    if (!job) return;
+    const fromJobId = job.job_id;
+    void run(async () => {
+      setProposal({
+        jobId: fromJobId,
+        view: await createProposalFromSolve(fromJobId, actorId),
+      });
+    });
+  }
+
   const running = job !== null && !TERMINAL_SOLVE_STATUSES.includes(job.status);
+  const createdProposal =
+    job !== null && proposal !== null && proposal.jobId === job.job_id ? proposal.view : null;
 
   return (
     <div className="space-y-4">
@@ -279,6 +301,37 @@ export function SolveJobs({ actorId }: { actorId: string }) {
             )}
 
             {job.diagnostic && <DiagnosticBlock diagnostic={job.diagnostic} />}
+
+            {job.status === "FEASIBLE" && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button onClick={createProposal} disabled={busy}>
+                    Create proposal from result
+                  </Button>
+                  <span className="text-xs text-muted-foreground">
+                    Turns this job&apos;s result into an unapproved provisional proposal; approving
+                    the proposal is the Registrar&apos;s separate decision.
+                  </span>
+                </div>
+                {createdProposal && (
+                  <div className="space-y-1">
+                    <KeyValues
+                      items={[
+                        ["proposal id", createdProposal.proposal_id],
+                        ["status", <StatusBadge value={createdProposal.status} />],
+                        ["sections", createdProposal.section_count],
+                        ["pinned snapshot", createdProposal.snapshot_id ?? "none"],
+                      ]}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      Copy the proposal id into the Approval screen&apos;s Proposal id field and
+                      click &quot;Approve proposal&quot; to create the term&apos;s approved
+                      schedule version.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
 
             {job.best_so_far && (
               <div className="space-y-1">

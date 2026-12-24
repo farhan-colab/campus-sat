@@ -1,8 +1,15 @@
-"""Solve job endpoints: submit, poll and cancel.
+"""Solve job endpoints: submit, poll, cancel and propose from the result.
 
-Submitting and cancelling are Registrar actions (`SOLVE_RUN`) and require an
-actor; polling is open, so any reader can follow a job's state and result.
-No request runs the solver: the worker (`run_next_job`) does that.
+Submitting, cancelling and creating a proposal from a feasible result are
+Registrar actions (`SOLVE_RUN`, the capability that authorises producing
+schedule proposals); polling is open, so any reader can follow a job's state and
+result. No request runs the solver: the worker (`run_next_job`) does that.
+
+`POST /api/solves/{job_id}/proposal` turns a `FEASIBLE` job's `best_so_far`
+schedule into a `PROPOSED` proposal pinned to the job's snapshot and projection,
+with the impact report from the job's own metrics. The proposal is unapproved:
+the Registrar approves it at `POST /api/proposals/{id}/approve`
+(`SCHEDULE_APPROVE`), which creates the term's approved schedule version.
 """
 
 from __future__ import annotations
@@ -15,6 +22,12 @@ from campus_sat.api.deps import ActorDep, SessionDep
 from campus_sat.config.constraint_config import ConstraintConfigNotFound
 from campus_sat.projection.engine import ProjectionVersionNotFound
 from campus_sat.rbac.capabilities import Capability, require_capability
+from campus_sat.schedule.provisional import (
+    SolveJobNotProposable,
+    UnplacedSolveSection,
+    propose_from_solve_job,
+)
+from campus_sat.schedule.versions import ProposalView, to_proposal_view
 from campus_sat.setup.service import SetupVersionNotFound
 from campus_sat.snapshots.service import SnapshotNotFound
 from campus_sat.solver.job_models import SolveJobView, SolveRequest, SubmitSolveResult
@@ -83,3 +96,27 @@ def cancel_solve_job(job_id: uuid.UUID, session: SessionDep, actor: ActorDep) ->
     except SolveJobNotCancellable as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return poll_job(session, job_id)
+
+
+@router.post(
+    "/solves/{job_id}/proposal",
+    response_model=ProposalView,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_proposal_from_solve_job(
+    job_id: uuid.UUID, session: SessionDep, actor: ActorDep
+) -> ProposalView:
+    """Turn a FEASIBLE solve job's result into a proposal awaiting approval."""
+    require_capability(actor, Capability.SOLVE_RUN)
+    try:
+        proposal = propose_from_solve_job(session, job_id, actor)
+    except SolveJobNotFound as exc:
+        raise HTTPException(status_code=404, detail=f"unknown solve job {job_id}") from exc
+    except (
+        SolveJobNotProposable,
+        UnplacedSolveSection,
+        ProjectionVersionNotFound,
+        SnapshotNotFound,
+    ) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_proposal_view(proposal)

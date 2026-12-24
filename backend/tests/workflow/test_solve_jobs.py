@@ -788,3 +788,155 @@ def test_solve_writes_require_an_actor(client, registrar, snapshot, setup, proje
     assert client.post("/api/solves", json=body).status_code == 401
     job_id = submit(client, registrar, projection["projection_version_id"])
     assert client.post(f"/api/solves/{job_id}/cancel").status_code == 401
+
+
+# --- a feasible solve job becomes a provisional proposal -------------------------
+
+
+def test_feasible_job_proposal_approves_to_the_terms_approved_schedule(
+    client,
+    registrar,
+    snapshot,
+    setup,
+    projection,
+    run_worker_once,
+    audit_rows,
+    session_factory,
+):
+    """The browser dry-run gap: solve management now reaches an approved schedule.
+
+    The job's result becomes a `PROPOSED` proposal pinned to the job's snapshot
+    and projection, and the ordinary approval route turns it into the term's
+    first approved schedule version - the one re-optimise and options read.
+    """
+    from campus_sat.schedule.reexport import latest_approved_version
+
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    view = run_and_poll(client, run_worker_once, job_id)
+    assert view["status"] == "FEASIBLE"
+
+    resp = client.post(f"/api/solves/{job_id}/proposal", headers=registrar.headers)
+    assert resp.status_code == 201, resp.text
+    proposal = resp.json()
+    assert proposal["status"] == "PROPOSED"
+    assert proposal["term_id"] == TERM_ID
+    assert proposal["snapshot_id"] == snapshot["snapshot_id"]
+    assert proposal["base_version_id"] is None
+    assert proposal["requested_by"] == registrar.actor_id
+    assert proposal["section_count"] == 2
+    assert set(proposal["sections"]) == {f"{TERM_ID}|CS101|001", f"{TERM_ID}|MATH101|001"}
+
+    placement = view["best_so_far"]["CS101-01"]
+    write = proposal["sections"][f"{TERM_ID}|CS101|001"]
+    assert write["key"] == {"term_id": TERM_ID, "course_id": "CS101", "section": "001"}
+    assert write["faculty_id"] == placement["faculty_id"]
+    assert write["room_id"] == placement["room_id"]
+    assert write["capacity"] == projection["assumptions"]["section_capacity"]["CS101"]["value"]
+    assert len(write["meeting_times"]) == 1
+    assert write["meeting_times"][0].startswith(",".join(placement["days"]) + " ")
+
+    entry = audit_rows.last("PROVISIONAL_PROPOSED")
+    assert entry.entity == "schedule_proposal"
+    assert entry.entity_id == proposal["proposal_id"]
+    assert entry.actor_id == registrar.actor_id
+    assert entry.after["solve_job_id"] == job_id
+    assert entry.after["term_id"] == TERM_ID
+    assert entry.after["snapshot_id"] == snapshot["snapshot_id"]
+    assert entry.after["projection_version_id"] == projection["projection_version_id"]
+
+    approved = client.post(
+        f"/api/proposals/{proposal['proposal_id']}/approve", headers=registrar.headers
+    )
+    assert approved.status_code == 201, approved.text
+    version = approved.json()
+    assert version["proposal_id"] == proposal["proposal_id"]
+    assert version["term_id"] == TERM_ID
+    assert version["version"] == 1
+    assert version["stage"] == "PROVISIONAL"
+    assert version["approved_by"] == registrar.actor_id
+    assert version["snapshot_id"] == snapshot["snapshot_id"]
+    assert version["section_count"] == 2
+    assert set(version["sections"]) == set(proposal["sections"])
+
+    with session_factory() as session:
+        latest = latest_approved_version(session, TERM_ID)
+    assert latest is not None
+    assert latest.id == uuid.UUID(version["schedule_version_id"])
+    assert latest.proposal_id == uuid.UUID(proposal["proposal_id"])
+
+    read = client.get(f"/api/proposals/{proposal['proposal_id']}")
+    assert read.status_code == 200, read.text
+    assert read.json()["status"] == "APPROVED"
+
+
+def test_infeasible_job_cannot_become_a_proposal(
+    client, registrar, impossible_projection, run_worker_once
+):
+    job_id = submit(client, registrar, impossible_projection["projection_version_id"])
+    view = run_and_poll(client, run_worker_once, job_id)
+    assert view["status"] == "INFEASIBLE"
+    resp = client.post(f"/api/solves/{job_id}/proposal", headers=registrar.headers)
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert "INFEASIBLE" in detail
+    assert "FEASIBLE" in detail
+
+
+def test_a_queued_job_cannot_become_a_proposal(client, registrar, snapshot, setup, projection):
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    resp = client.post(f"/api/solves/{job_id}/proposal", headers=registrar.headers)
+    assert resp.status_code == 409, resp.text
+    assert "QUEUED" in resp.json()["detail"]
+
+
+def test_a_feasible_job_without_a_result_cannot_become_a_proposal(
+    client, registrar, snapshot, setup, projection, run_worker_once, session_factory
+):
+    from campus_sat.solver.job_models import SolveJob
+
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    assert run_and_poll(client, run_worker_once, job_id)["status"] == "FEASIBLE"
+    with session_factory() as session:
+        job = session.get(SolveJob, uuid.UUID(job_id))
+        job.best_so_far = None
+        session.commit()
+
+    resp = client.post(f"/api/solves/{job_id}/proposal", headers=registrar.headers)
+    assert resp.status_code == 409, resp.text
+    assert "best-so-far" in resp.json()["detail"]
+
+
+def test_a_result_missing_a_projected_section_is_refused_not_written(
+    client, registrar, snapshot, setup, projection, run_worker_once, session_factory
+):
+    from campus_sat.solver.job_models import SolveJob
+
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    view = run_and_poll(client, run_worker_once, job_id)
+    with session_factory() as session:
+        job = session.get(SolveJob, uuid.UUID(job_id))
+        job.best_so_far = {"CS101-01": view["best_so_far"]["CS101-01"]}
+        session.commit()
+
+    resp = client.post(f"/api/solves/{job_id}/proposal", headers=registrar.headers)
+    assert resp.status_code == 409, resp.text
+    assert "MATH101-01" in resp.json()["detail"]
+    assert "unplaced" in resp.json()["detail"]
+
+
+def test_proposal_of_an_unknown_job_is_404(client, registrar):
+    missing = "00000000-0000-0000-0000-000000000000"
+    resp = client.post(f"/api/solves/{missing}/proposal", headers=registrar.headers)
+    assert resp.status_code == 404, resp.text
+
+
+def test_proposing_from_a_job_requires_solve_run_and_an_actor(
+    client, registrar, non_registrar, snapshot, setup, projection, run_worker_once
+):
+    job_id = submit(client, registrar, projection["projection_version_id"])
+    assert run_and_poll(client, run_worker_once, job_id)["status"] == "FEASIBLE"
+    denied = client.post(f"/api/solves/{job_id}/proposal", headers=non_registrar.headers)
+    assert denied.status_code == 403, denied.text
+    assert client.post(f"/api/solves/{job_id}/proposal").status_code == 401
+    allowed = client.post(f"/api/solves/{job_id}/proposal", headers=registrar.headers)
+    assert allowed.status_code == 201, allowed.text

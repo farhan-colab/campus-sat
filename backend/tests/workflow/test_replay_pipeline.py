@@ -635,6 +635,7 @@ def test_the_replay_and_the_options_comparison_share_profile_and_section_convent
     from campus_sat.projection.engine import projected_sections
     from campus_sat.replay import pipeline as replay_pipeline
     from campus_sat.schedule import options as schedule_options
+    from campus_sat.schedule import provisional as schedule_provisional
     from campus_sat.solver.job_runner import (
         DEFAULT_ENROLLMENT,
         projected_section_capacity,
@@ -647,8 +648,18 @@ def test_the_replay_and_the_options_comparison_share_profile_and_section_convent
     assert projected_section_capacity(
         {"assumptions": {"section_capacity": {"CHEM-101": {"value": 6}}}}, "CHEM-101"
     ) == 6
-    assert replay_pipeline.section_ids is section_ids
-    assert replay_pipeline.projected_sections is projected_sections
+    # The placement -> assignment conversion lives in one shared module: the
+    # replay and the solve-job proposal route both use it, and it reads the same
+    # section-id and projection conventions the solve job does.
+    assert schedule_provisional.section_ids is section_ids
+    assert schedule_provisional.projected_sections is projected_sections
+    assert (
+        replay_pipeline.assignment_from_placements
+        is schedule_provisional.assignment_from_placements
+    )
+    assert (
+        replay_pipeline.UnplacedSolveSection is schedule_provisional.UnplacedSolveSection
+    )
 
     profile = schedule_options.get_weight_profile("faculty-friendly")
     sample = SolveInput(term=TermGrid(days=["MON"], slots_per_day_minutes=[(480, 600)]))

@@ -366,6 +366,17 @@ export function cancelSolveJob(jobId: string, actorId: string): Promise<SolveJob
   });
 }
 
+/**
+ * Turn a FEASIBLE solve job's result into an unapproved provisional proposal.
+ * Approve the returned proposal id on the approval screen to create the term's
+ * approved schedule version.
+ */
+export function createProposalFromSolve(jobId: string, actorId: string): Promise<ProposalView> {
+  return request<ProposalView>(`/solves/${encodeURIComponent(jobId)}/proposal`, actorId, {
+    method: "POST",
+  });
+}
+
 // --- impact reports ---------------------------------------------------------------
 
 export interface UnmetDemand {

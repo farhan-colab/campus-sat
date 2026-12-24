@@ -82,14 +82,12 @@ from campus_sat.ib.contracts import (
     RoomDTO,
     SectionKey,
     SectionRecordDTO,
-    SectionWriteDTO,
     StudentDTO,
 )
 from campus_sat.ib.fake_ib import FakeIB, TermFixture
 from campus_sat.projection.engine import (
     create_projection_version,
     project,
-    projected_sections,
 )
 from campus_sat.rbac.capabilities import Actor
 from campus_sat.replay.report import (
@@ -115,18 +113,18 @@ from campus_sat.schedule.exception_editor import (
 )
 from campus_sat.schedule.impact import ImpactReport
 from campus_sat.schedule.options import apply_profile, generate_options
+from campus_sat.schedule.provisional import (
+    UnplacedSolveSection,
+    assignment_from_placements,
+)
 from campus_sat.schedule.reexport import (
     ReoptimisationInfeasible,
     build_local_inputs,
     build_reoptimisation_inputs,
-    format_meeting_times,
     reference_schedule,
     reoptimise,
 )
-from campus_sat.schedule.versions import (
-    ScheduleAssignment,
-    ScheduleVersion,
-)
+from campus_sat.schedule.versions import ScheduleVersion
 from campus_sat.setup.service import publish_setup
 from campus_sat.setup.validation import SetupDraft
 from campus_sat.snapshots.service import SnapshotPhase, create_snapshot
@@ -139,15 +137,12 @@ from campus_sat.solver.job_models import (
 from campus_sat.solver.job_runner import (
     build_solve_input,
     poll_job,
-    projected_section_capacity,
     run_next_job,
-    section_ids,
     submit_solve,
 )
 from campus_sat.solver.kernel import solve
 from campus_sat.solver.models import (
     Overload,
-    Placement,
     SolveInput,
     SolveMetrics,
     SolveOutput,
@@ -521,7 +516,12 @@ def run_replay(
             + (f": {job.error}" if job.error else "")
             + ")"
         )
-    assignment = _provisional_assignment(term_id, snapshot1.id, projection, job.best_so_far)
+    try:
+        assignment = assignment_from_placements(
+            term_id, snapshot1.id, projection, job.best_so_far
+        )
+    except UnplacedSolveSection as exc:
+        raise ReplayFailed(f"the provisional solve left a section unplaced: {exc}") from exc
     provisional_proposal = create_proposal(
         session,
         None,
@@ -662,49 +662,6 @@ def _run_provisional_solve(
         run_next_job(session)
         view = poll_job(session, job.id)
     return view
-
-
-def _provisional_assignment(
-    term_id: str,
-    snapshot_id: uuid.UUID,
-    projection,
-    placements: dict[str, Placement],
-) -> ScheduleAssignment:
-    """The solved provisional schedule as the assignment an approval freezes.
-
-    The job runner's solve input names a course's sections `"{course}-01"`.."02"
-    (`job_runner.section_ids`); the projected sections PeopleSoft writes are
-    `001`.. (`projection.engine.projected_sections`), and the seats each section
-    holds are the projection's capacity assumption (`job_runner.
-    projected_section_capacity`). Both sides read those helpers, so the replay
-    cannot describe a section identity the solve job does not use.
-    """
-    payload = projection.payload or {}
-    courses = payload.get("courses") or {}
-    sections: dict[SectionKey, SectionWriteDTO] = {}
-    for course_id, course in courses.items():
-        count = int(course.get("sections") or 0)
-        capacity = projected_section_capacity(payload, course_id)
-        for job_section_id, key in zip(
-            section_ids(course_id, count),
-            projected_sections(term_id, course_id, count),
-            strict=True,
-        ):
-            placement = placements.get(job_section_id)
-            if placement is None:
-                raise ReplayFailed(
-                    f"the provisional solve left section {job_section_id!r} unplaced"
-                )
-            sections[key] = SectionWriteDTO(
-                key=key,
-                capacity=capacity,
-                faculty_id=placement.faculty_id,
-                room_id=placement.room_id,
-                meeting_times=[
-                    format_meeting_times(placement.days, placement.start_min, placement.end_min)
-                ],
-            )
-    return ScheduleAssignment(term_id=term_id, snapshot_id=snapshot_id, sections=sections)
 
 
 # --- what the dataset is, as the report discloses it ---------------------------------
