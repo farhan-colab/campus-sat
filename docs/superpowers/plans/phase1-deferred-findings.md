@@ -150,6 +150,26 @@ Tracked register of **Minor** findings deferred from per-task reviews (see `2026
 | T9-16 | 9 | `frontend/src/App.tsx` | Hash navigation read once; no `hashchange` listener | open |
 | T9-17 | 9 | `frontend/src/screens/SolveJobs.tsx` | Continuous-polling toggle's `disabled` omits `busy` (pre-existing, unchanged) | open |
 | T9-18 | 9 | operator workflow | Rollback export requires the Registrar to re-pull `?phase=enrollment` after the schedule-in-force export (divergence gate pins the latest enrolment snapshot) — documented behaviour, confirm before pilot | open |
+| T10-01 | 10 | `solver/kernel.py` | Configuring `drift` as hard silently pins the same-day window to 0 (ignores configured `same_day_window_minutes`; statement does not say) | open |
+| T10-02 | 10 | `solver/kernel.py` | Soft exclusivity slack caps concurrency at two sections per time point; penalty per time point not per clashing pair | open |
+| T10-03 | 10 | `solver/kernel.py` | `_add_component_link` and `_add_component_link_soft` duplicate membership filter / shared-slot intersection / supporter check | open |
+| T10-04 | 10 | `config/constraint_config.py` | `current_constraint_config_version` selects by `version desc`, not `effective_from` — future-dated version is pinned immediately (effective_from descriptive only) | open |
+| T10-05 | 10 | `config/constraint_config.py` | `room_utilisation_affinity` declared `enabled=False`; enabling in UI accepted and silently does nothing (no data to price) | open |
+| T10-06 | 10 | `frontend/src/screens/ScheduleOptions.tsx`, `SolveJobs.tsx` | `.catch(() => undefined)` swallows weight-profiles fetch failure and silently shows hardcoded `WEIGHT_PROFILES` | open |
+| T10-07 | 10 | `frontend/src/screens/InstituteConfig.tsx` | Comment claims unknown parameter shapes stay read-only JSON, but editable `shape: "days"` input parses it | open |
+| T10-08 | 10 | `frontend/src/screens/InstituteConfig.tsx` | `DEFAULT_WEIGHTS` duplicates kernel's default weight numbers in UI | open |
+| T10-09 | 10 | `frontend/src/screens/Setup.tsx`, `InstituteConfig.tsx` | `splitList` duplicated verbatim; issue alert hand-rolled in Setup.tsx | open |
+| T10-10 | 10 | `frontend/src/screens/InstituteConfig.tsx` | `effective_from` validated only by regex (`2027-02-30` passes client-side → opaque 422) | open |
+| T10-11 | 10 | `tests/workflow/test_constraint_config.py` | Weak assertions (truthiness only; `or` short-circuit on duplicate-key reason) | open |
+| T10-12 | 10 | `tests/workflow/test_constraint_config.py` | Coverage gaps: hard-flip path (fixed in round 1 now covered), duplicate constraint keys, `overload_allowed` other values, drift hard, duplicate-key validate branch | open |
+| T10-13 | 10 | `solver/job_runner.py` | Non-UUID `constraint_config_version_id` returns 404 (miss), 422 would be right | open |
+| T10-14 | 10 | (test output) | `1 warning` in reported pytest output not identified (pre-existing httpx/starlette warning) | open |
+| T10-15 | 10 | `projection/engine.py` | `project()` docstring says section_ceiling `parameters` govern the ceiling — not read (doc overstates) | open |
+| T10-16 | 10 | `projection/engine.py` | `next(... default_constraints())` has no default → StopIteration if taxonomy drops key (unreachable today) | open |
+| T10-17 | 10 | `projection/engine.py` | Disabled ceiling silently drops an explicit per-request `instructor_capacity` assumption (not noted in payload) | open |
+| T10-18 | 10 | `projection/engine.py` / `api/projection.py` | Projection version pins snapshot+setup only; constraint-config version recorded in assumptions only, not in `PROJECTION_CREATED` audit `after` | open |
+| T10-19 | 10 | `solver/kernel.py` | `_verify` docstring doesn't enumerate newly counted hard preference/spread families | open |
+| T10-20 | 10 | `solver/kernel.py` | `_diagnose` calls a deletion-pass result "minimum_relaxations" (minimal, not minimum-cardinality) — pre-existing wording | open |
 
 ## Review-ruled follow-ups (not minors)
 
