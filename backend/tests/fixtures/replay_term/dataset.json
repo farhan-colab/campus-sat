@@ -1,0 +1,354 @@
+{
+  "data_source": "fixture",
+  "instructor_capacity": {},
+  "label": "synthetic fixture-only completed term: never acceptance data",
+  "manual_edits": [],
+  "profile_ids": [
+    "least-disruption",
+    "faculty-friendly"
+  ],
+  "section_capacity": {
+    "CHEM-101": 6,
+    "MATH-101": 6
+  },
+  "setup": {
+    "faculty": [
+      {
+        "contact_hour_limit": 12,
+        "courses": [
+          "CHEM-101",
+          "MATH-101"
+        ],
+        "id": "F1"
+      },
+      {
+        "contact_hour_limit": 12,
+        "courses": [
+          "CHEM-101",
+          "MATH-101"
+        ],
+        "id": "F2"
+      },
+      {
+        "contact_hour_limit": 12,
+        "courses": [
+          "CHEM-101",
+          "MATH-101"
+        ],
+        "id": "F3"
+      },
+      {
+        "contact_hour_limit": 12,
+        "courses": [
+          "CHEM-101",
+          "MATH-101"
+        ],
+        "id": "F4"
+      }
+    ],
+    "partitions": {},
+    "study_plans": {
+      "P1": {
+        "1": [
+          "CHEM-101",
+          "MATH-101"
+        ]
+      }
+    },
+    "unit_caps": [
+      {
+        "max_units": 18,
+        "min_cgpa": 0.0
+      }
+    ]
+  },
+  "term": {
+    "course_offerings": [
+      {
+        "course_id": "CHEM-101",
+        "level": 100,
+        "prerequisites": [],
+        "title": "General Chemistry",
+        "units": 3
+      },
+      {
+        "course_id": "MATH-101",
+        "level": 100,
+        "prerequisites": [],
+        "title": "Calculus I",
+        "units": 3
+      }
+    ],
+    "ends_on": null,
+    "enrollments": [
+      {
+        "course_id": "CHEM-101",
+        "override": false,
+        "section": "001",
+        "student_id": "S-01"
+      },
+      {
+        "course_id": "CHEM-101",
+        "override": false,
+        "section": "001",
+        "student_id": "S-02"
+      },
+      {
+        "course_id": "CHEM-101",
+        "override": false,
+        "section": "002",
+        "student_id": "S-03"
+      },
+      {
+        "course_id": "CHEM-101",
+        "override": false,
+        "section": "002",
+        "student_id": "S-04"
+      },
+      {
+        "course_id": "MATH-101",
+        "override": false,
+        "section": "001",
+        "student_id": "S-05"
+      },
+      {
+        "course_id": "MATH-101",
+        "override": false,
+        "section": "001",
+        "student_id": "S-06"
+      },
+      {
+        "course_id": "MATH-101",
+        "override": false,
+        "section": "002",
+        "student_id": "S-07"
+      },
+      {
+        "course_id": "MATH-101",
+        "override": false,
+        "section": "002",
+        "student_id": "S-08"
+      }
+    ],
+    "faculty": [
+      {
+        "contact_hour_limit": 12,
+        "faculty_id": "F1",
+        "name": "Dr F1",
+        "qualified_courses": [
+          "CHEM-101",
+          "MATH-101"
+        ]
+      },
+      {
+        "contact_hour_limit": 12,
+        "faculty_id": "F2",
+        "name": "Dr F2",
+        "qualified_courses": [
+          "CHEM-101",
+          "MATH-101"
+        ]
+      },
+      {
+        "contact_hour_limit": 12,
+        "faculty_id": "F3",
+        "name": "Dr F3",
+        "qualified_courses": [
+          "CHEM-101",
+          "MATH-101"
+        ]
+      },
+      {
+        "contact_hour_limit": 12,
+        "faculty_id": "F4",
+        "name": "Dr F4",
+        "qualified_courses": [
+          "CHEM-101",
+          "MATH-101"
+        ]
+      }
+    ],
+    "programs": [
+      {
+        "level_count": 1,
+        "name": "BSc Scheduling",
+        "program_id": "P1"
+      }
+    ],
+    "requirement_progress": [],
+    "rooms": [
+      {
+        "building": "B01",
+        "capacity": 30,
+        "room_id": "R1",
+        "room_type": "LECTURE"
+      },
+      {
+        "building": "B01",
+        "capacity": 30,
+        "room_id": "R2",
+        "room_type": "LECTURE"
+      },
+      {
+        "building": "B01",
+        "capacity": 30,
+        "room_id": "R3",
+        "room_type": "LECTURE"
+      },
+      {
+        "building": "B01",
+        "capacity": 30,
+        "room_id": "R4",
+        "room_type": "LECTURE"
+      }
+    ],
+    "sections": [
+      {
+        "capacity": 30,
+        "enrolled": 0,
+        "faculty_id": "F1",
+        "key": {
+          "course_id": "CHEM-101",
+          "section": "001",
+          "term_id": "T1"
+        },
+        "meeting_times": [
+          "MWF 09:00-09:50"
+        ],
+        "room_id": "R1"
+      },
+      {
+        "capacity": 30,
+        "enrolled": 0,
+        "faculty_id": "F1",
+        "key": {
+          "course_id": "CHEM-101",
+          "section": "002",
+          "term_id": "T1"
+        },
+        "meeting_times": [
+          "MWF 09:00-09:50"
+        ],
+        "room_id": "R1"
+      },
+      {
+        "capacity": 30,
+        "enrolled": 0,
+        "faculty_id": "F1",
+        "key": {
+          "course_id": "MATH-101",
+          "section": "001",
+          "term_id": "T1"
+        },
+        "meeting_times": [
+          "MWF 09:00-09:50"
+        ],
+        "room_id": "R1"
+      },
+      {
+        "capacity": 30,
+        "enrolled": 0,
+        "faculty_id": "F1",
+        "key": {
+          "course_id": "MATH-101",
+          "section": "002",
+          "term_id": "T1"
+        },
+        "meeting_times": [
+          "MWF 09:00-09:50"
+        ],
+        "room_id": "R1"
+      }
+    ],
+    "starts_on": null,
+    "students": [
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-01",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-02",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-03",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-04",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-05",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-06",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-07",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-08",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-09",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-10",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S-11",
+        "units_completed": 30
+      },
+      {
+        "cgpa": 3.0,
+        "level": 1,
+        "program_id": "P1",
+        "student_id": "S77",
+        "units_completed": 30
+      }
+    ],
+    "term_id": "T1",
+    "term_name": "Replay Fixture Term"
+  },
+  "term_id": "T1"
+}

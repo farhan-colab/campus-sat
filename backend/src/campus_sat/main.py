@@ -19,6 +19,7 @@ from campus_sat.api.exports import router as exports_router
 from campus_sat.api.options import router as options_router
 from campus_sat.api.projection import router as projection_router
 from campus_sat.api.reoptimisation import router as reoptimisation_router
+from campus_sat.api.replay import router as replay_router
 from campus_sat.api.setup import router as setup_router
 from campus_sat.api.snapshots import router as snapshots_router
 from campus_sat.api.solve_jobs import router as solve_jobs_router
@@ -29,6 +30,7 @@ from campus_sat.export import reconciliation as export_reconciliation  # noqa: F
 from campus_sat.ib.adapter import IBAdapter
 from campus_sat.ib.fake_ib import FakeIB
 from campus_sat.rbac.capabilities import ActorDirectory
+from campus_sat.replay import pipeline as replay_pipeline  # noqa: F401  (registers replay_runs)
 from campus_sat.schedule import exception_editor as schedule_exception_editor  # noqa: F401
 from campus_sat.schedule import options as schedule_options  # noqa: F401
 from campus_sat.schedule import versions as schedule_versions  # noqa: F401
@@ -61,6 +63,7 @@ def create_app(
     app.include_router(exports_router)
     app.include_router(reoptimisation_router)
     app.include_router(options_router)
+    app.include_router(replay_router)
     app.include_router(audit_router)
     return app
 
