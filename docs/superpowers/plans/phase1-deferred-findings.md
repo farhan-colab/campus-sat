@@ -170,6 +170,25 @@ Tracked register of **Minor** findings deferred from per-task reviews (see `2026
 | T10-18 | 10 | `projection/engine.py` / `api/projection.py` | Projection version pins snapshot+setup only; constraint-config version recorded in assumptions only, not in `PROJECTION_CREATED` audit `after` | open |
 | T10-19 | 10 | `solver/kernel.py` | `_verify` docstring doesn't enumerate newly counted hard preference/spread families | open |
 | T10-20 | 10 | `solver/kernel.py` | `_diagnose` calls a deletion-pass result "minimum_relaxations" (minimal, not minimum-cardinality) — pre-existing wording | open |
+| T11-01 | 11 | `replay/report.py` | `INSTITUTE_SCALES = {small:50, medium:200, large:600}` has no cited source; "seconds per run" unit only in docstring | open |
+| T11-02 | 11 | `replay/pipeline.py` | `hard_violations` criterion also requires `not unplaced_sections`, `touched > 0`, export applied — conflates export outcome with constraint violation in the verdict name | open |
+| T11-03 | 11 | `replay/report.py` | `gap_severity` medium rule trips on `solver.exceptions` including resolved pairs; docstring says unresolved | open |
+| T11-04 | 11 | `replay/pipeline.py` | `_run_provisional_solve` loops on `run_next_job` which claims the globally oldest QUEUED job; `_MAX_WORKER_TURNS=32` bail message says "QUEUED" | open |
+| T11-05 | 11 | `replay/pipeline.py` | `solver_gaps` gets one `GapRecord` per replay regardless of edit count while evidence says `{N} edit(s) → {M} gap(s)` | open |
+| T11-06 | 11 | `api/replay.py` | `assert run is not None` in request handler → unaudited AssertionError/500 | open |
+| T11-07 | 11 | `api/replay.py` | Failed acceptance replay recorded on run row but never audited (success is) | open |
+| T11-08 | 11 | `replay/pipeline.py` / `api/replay.py` | `except (UnknownWeightProfile, ValueError)` too broad → any internal ValueError becomes 422 "invalid replay input" | open |
+| T11-09 | 11 | `tests/workflow/test_replay_pipeline.py` | Coverage gaps: 409 paths (chain FAILED, GET on FAILED run), export-diverged branch, no-feasible-profile | open |
+| T11-10 | 11 | `replay/report.py` | `CRITERIA_NAMES` exported but never used to build/assert the criteria list | open |
+| T11-11 | 11 | `replay/pipeline.py` | 753-line file carries ORM row, input schema/IB adapter, chain orchestration, five criteria evaluators | open |
+| T11-12 | 11 | `tests/fixtures/replay_term/__init__.py` | Docstring names a test `test_dataset_json_matches_the_builder` that does not exist | open |
+| T11-13 | 11 | `tests/fixtures/replay_term/FIXTURE_ONLY.md` / `dataset.json` | Invalid UTF-8 bytes in two bullet lines; dataset.json no trailing newline | open |
+| T11-14 | 11 | `replay/pipeline.py` | `_MAX_WORKER_TURNS` exhaustion reports job status, not turn exhaustion (bundled with T11-04) | open |
+| T11-15 | 11 | `api/replay.py` | `_mark_failed` stores `f"{type(exc).__name__}: {exc}"` returned verbatim by GET (open read) — possible internal detail leak | open |
+| T11-16 | 11 | (test output) | Starlette/httpx `TestClient` deprecation warning still present (pre-existing) | open |
+| T11-17 | 11 | `replay/pipeline.py` | Measurement re-solve duplicates official solves because `ImpactReport` doesn't carry `runtime_seconds`/`proven_optimal` | open |
+| T11-18 | 11 | `replay/pipeline.py` | `dataset_sha256` hashes raw JSON structure not normalised DTO semantics (an ignored extra key escapes the fixture digest pin; provenance attestation still required) | open |
+| T11-19 | 11 | `api/replay.py` | Recomputes `data_source_verdict` (full sha256) that `run_replay` computes again | open |
 
 ## Review-ruled follow-ups (not minors)
 
