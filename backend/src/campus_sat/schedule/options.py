@@ -53,7 +53,7 @@ from campus_sat.schedule.reexport import (
 )
 from campus_sat.schedule.versions import ProposalStatus
 from campus_sat.solver.kernel import solve
-from campus_sat.solver.models import Diagnostic
+from campus_sat.solver.models import Diagnostic, SolveInput
 
 #: Namespace for the deterministic id of one option in a comparison.
 _OPTION_NAMESPACE = uuid.UUID("7d3b1c1e-5a0c-4d2e-9a51-2b7c0f0d8e11")
@@ -215,6 +215,25 @@ def generate_options(
     return options
 
 
+def apply_profile(profile: WeightProfile, solve_input: SolveInput) -> SolveInput:
+    """`solve_input` as one profile's pass solves it: its weights and its overload rule.
+
+    This is the one place a weight profile is turned into a kernel input. The
+    options comparison solves the result and the acceptance replay *measures*
+    the same call, so the profile quality a replay reports can only ever
+    describe the solve the chain actually ran: the profile's soft-objective
+    weights replace the configured ones and `overload_allowed` sets whether a
+    contact-hour overload is permitted; the configured on/off and hard/soft
+    status still apply.
+    """
+    return solve_input.model_copy(
+        update={
+            "weights": objective_weights(profile),
+            "allow_overload": allows_overload(profile),
+        }
+    )
+
+
 def generate_option(
     session: Session,
     inputs: ReoptimisationInputs,
@@ -226,15 +245,10 @@ def generate_option(
     """One profile's pass over `inputs`: its option, proposal and impact report.
 
     The profile's numbers replace the configured soft-objective weights for this
-    one pass; the configured constraint on/off and hard/soft status still apply
-    (`config` defaults to the inputs' pinned configuration).
+    one pass (`apply_profile`); the configured constraint on/off and hard/soft
+    status still apply (`config` defaults to the inputs' pinned configuration).
     """
-    solve_input = inputs.solve_input.model_copy(
-        update={
-            "weights": objective_weights(profile),
-            "allow_overload": allows_overload(profile),
-        }
-    )
+    solve_input = apply_profile(profile, inputs.solve_input)
     if config is None:
         config = inputs.constraint_config
     output = solve(solve_input, config) if config is not None else solve(solve_input)

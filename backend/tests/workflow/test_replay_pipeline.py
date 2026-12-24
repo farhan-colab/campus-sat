@@ -19,16 +19,36 @@ data can never produce a go/no-go (`signoff_ready` is false for it).
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
+import uuid
 
 import pytest
+from sqlalchemy import select
 
+from campus_sat.api import replay as replay_api
+from campus_sat.replay.pipeline import ReplayRun, ReplayRunStatus
+from campus_sat.schedule.reexport import parse_meeting_times
+from campus_sat.schedule.versions import ScheduleVersion
 from tests.fixtures.replay_term import DATASET_PATH, ReplayFixture, dataset_payload
 
 #: The manual edit the replay-with-edit test uploads: it moves CHEM-101-001
 #: from its solved slot to FRI 14:00 (a legal slot of the Phase 1 grid).
 ONE_MANUAL_EDIT = {"section": "CHEM-101-001", "days": ["FRI"], "start_min": 840}
+
+#: A hand edit that gives CHEM-101-001 to F1 on a slot F1 is free: on a term
+#: whose faculty hold a one-hour contact limit, F1 then overloads by an hour.
+INTRODUCING_OVERLOAD_EDIT = {
+    "section": "CHEM-101-001",
+    "faculty_id": "F1",
+    "days": ["MON"],
+    "start_min": 480,
+}
+
+#: The term rows' own name of a dataset that is no longer the synthetic
+#: fixture's content: stands in for a real extract in the sign-off tests.
+REAL_TERM_NAME = "Fall 2026 real extract (test stand-in)"
 
 
 # --- fixtures and helpers ---------------------------------------------------------
@@ -83,6 +103,23 @@ def run_with_one_manual_edit(client, registrar, replay_fixture) -> _AttrDict:
     """Run a replay whose dataset carries one Registrar hand edit."""
     rid = start_replay(client, registrar, replay_fixture.files_with_manual_edit(ONE_MANUAL_EDIT))
     return poll(client, rid)
+
+
+def content_sha256(payload: dict) -> str:
+    """The dataset's content digest: the digest a provenance attestation names."""
+    from campus_sat.replay.pipeline import ReplayDataset, dataset_sha256
+
+    return dataset_sha256(ReplayDataset.model_validate(payload))
+
+
+def provenance_for(payload: dict, *, source: str = "peoplesoft-prod") -> dict:
+    """A provenance attestation naming `payload`'s content digest."""
+    return {
+        "source": source,
+        "extracted_at": "2026-12-01T08:00:00+00:00",
+        "extracted_by": "term-extract/1.0",
+        "content_sha256": content_sha256(payload),
+    }
 
 
 # --- the brief's tests -------------------------------------------------------------
@@ -196,25 +233,18 @@ def test_manual_edit_fails_accepted_without_manual_edits_and_is_gap_captured(
     assert gap.gap_log_id
 
 
-def test_signoff_ready_needs_real_data_and_a_manual_baseline(client, registrar, replay_fixture):
+def test_signoff_ready_needs_verified_real_data_and_a_manual_baseline(
+    client, registrar, replay_fixture
+):
     # Fixture data with a baseline: still no go/no-go.
     fixture_with_baseline = poll(
         client, start_replay(client, registrar, replay_fixture.files_with_baseline(480.0))
     )
     assert fixture_with_baseline["signoff_ready"] is False
 
-    # Real data without a baseline: the effort criterion stays blocked.
-    real_without_baseline = poll(
-        client,
-        start_replay(
-            client, registrar, replay_fixture.files_for(data_source="real")
-        ),
-    )
-    assert real_without_baseline["criteria"][3].passed is None
-    assert real_without_baseline["signoff_ready"] is False
-
-    # Real data plus a manual baseline and every criterion passing: go/no-go.
-    real_with_baseline = poll(
+    # The synthetic fixture payload relabelled "real" against a baseline: the
+    # declared string is not a provenance attestation, so it stays synthetic.
+    relabelled = poll(
         client,
         start_replay(
             client,
@@ -222,9 +252,121 @@ def test_signoff_ready_needs_real_data_and_a_manual_baseline(client, registrar, 
             replay_fixture.files_for(data_source="real", registrar_minutes=480.0),
         ),
     )
+    assert relabelled["declared_data_source"] == "real"
+    assert relabelled["data_source"] == "fixture"
+    assert relabelled["signoff_ready"] is False
+    assert "synthetic fixture" in relabelled["signoff_blocked"]
+
+    # A dataset that is no longer the fixture's content, relabelled "real" but
+    # with no extract attestation: the declaration alone still is not real data.
+    unattested = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(
+                data_source="real",
+                term_name=REAL_TERM_NAME,
+                registrar_minutes=480.0,
+            ),
+        ),
+    )
+    assert unattested["declared_data_source"] == "real"
+    assert unattested["data_source"] == "fixture"
+    assert unattested["signoff_ready"] is False
+    assert "provenance" in unattested["signoff_blocked"]
+
+    # Real data (a dataset that is no longer the fixture's content, with the
+    # extract's attestation) without a baseline: effort stays blocked.
+    real_payload = dataset_payload(data_source="real", term_name=REAL_TERM_NAME)
+    real_without_baseline = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(
+                data_source="real",
+                term_name=REAL_TERM_NAME,
+                provenance=provenance_for(real_payload),
+            ),
+        ),
+    )
+    assert real_without_baseline["data_source"] == "real"
+    assert real_without_baseline["criteria"][3].passed is None
+    assert real_without_baseline["signoff_ready"] is False
+    assert "manual baseline" in real_without_baseline["signoff_blocked"]
+
+    # Real data plus a manual baseline and every criterion passing: go/no-go.
+    real_with_baseline = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(
+                data_source="real",
+                term_name=REAL_TERM_NAME,
+                registrar_minutes=480.0,
+                provenance=provenance_for(real_payload),
+            ),
+        ),
+    )
     assert real_with_baseline["data_source"] == "real"
     assert all(c.passed is True for c in real_with_baseline["criteria"])
     assert real_with_baseline["signoff_ready"] is True
+    assert real_with_baseline["signoff_blocked"] is None
+
+
+def test_a_provenance_stamp_over_the_synthetic_fixture_cannot_sign_off(
+    client, registrar, replay_fixture
+):
+    """Even an attestation naming the fixture's own content digest is refused."""
+    fixture_payload = dataset_payload(data_source="real")
+    forged = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(
+                data_source="real",
+                registrar_minutes=480.0,
+                provenance=provenance_for(fixture_payload),
+            ),
+        ),
+    )
+    assert forged["declared_data_source"] == "real"
+    assert forged["data_source"] == "fixture"
+    assert forged["signoff_ready"] is False
+    assert "synthetic fixture" in forged["signoff_blocked"]
+
+
+def test_the_report_and_the_audit_entry_carry_the_label_and_the_provenance(
+    client, registrar, replay_fixture, audit_rows
+):
+    payload = dataset_payload(data_source="real", term_name=REAL_TERM_NAME)
+    provenance = provenance_for(payload)
+    report = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(
+                data_source="real",
+                term_name=REAL_TERM_NAME,
+                registrar_minutes=480.0,
+                provenance=provenance,
+            ),
+        ),
+    )
+    assert report["label"] == dataset_payload()["label"]
+    assert report["dataset_sha256"] == provenance["content_sha256"]
+    assert report["provenance"]["source"] == provenance["source"]
+    assert report["provenance"]["content_sha256"] == provenance["content_sha256"]
+    entry = audit_rows.last("REPLAY_RUN")
+    assert entry.after["label"] == report["label"]
+    assert entry.after["dataset_sha256"] == provenance["content_sha256"]
+    assert entry.after["declared_data_source"] == "real"
+    assert entry.after["provenance"]["source"] == provenance["source"]
+    assert entry.after["signoff_ready"] is True
 
 
 # --- the endpoint's contract --------------------------------------------------------
@@ -261,3 +403,181 @@ def test_reading_an_unknown_replay_is_404(client):
 def test_the_checked_in_fixture_dataset_is_the_builder_output():
     """`dataset.json` is what the smoke check uploads: pin it to the builder."""
     assert json.loads(DATASET_PATH.read_text(encoding="utf-8")) == dataset_payload()
+    from campus_sat.replay.pipeline import SYNTHETIC_FIXTURE_SHA256
+
+    # The synthetic-content digest the replay refuses to sign off is pinned to
+    # the fixture builder: a fixture change cannot silently stop matching it.
+    assert content_sha256(dataset_payload()) == SYNTHETIC_FIXTURE_SHA256
+
+
+def test_the_replay_handler_is_synchronous_not_an_async_endpoint(client):
+    """The chain must run off the event loop so polls are answered while it runs."""
+    route = next(
+        route for route in replay_api.router.routes if route.endpoint is replay_api.start_replay
+    )
+    assert route.methods == {"POST"}
+    assert not inspect.iscoroutinefunction(route.endpoint)
+    assert not inspect.iscoroutinefunction(replay_api.start_replay)
+
+
+def test_a_running_replay_reads_back_as_running(client, session_factory):
+    """`GET /api/replay/{id}` on an unfinished run is a 409 RUNNING, not a hang."""
+    run = ReplayRun(
+        id=uuid.uuid4(),
+        term_id="T1",
+        data_source="fixture",
+        status=ReplayRunStatus.RUNNING.value,
+        created_by="registrar",
+    )
+    with session_factory() as session:
+        session.add(run)
+        session.commit()
+        run_id = str(run.id)
+    response = client.get(f"/api/replay/{run_id}")
+    assert response.status_code == 409, response.text
+    assert "RUNNING" in response.json()["detail"]
+
+
+def test_a_hand_edit_that_introduces_an_overload_is_disclosed_not_silent(
+    client, registrar, replay_fixture
+):
+    """The approved (hand-edited) schedule is what the criterion measures."""
+    report = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(
+                manual_edits=[INTRODUCING_OVERLOAD_EDIT], contact_hour_limit=1
+            ),
+        ),
+    )
+    criterion = {c.name: c for c in report["criteria"]}["no_silent_overloads"]
+    assert criterion.passed is True
+    assert "overload" in criterion.evidence
+    assert "F1" in criterion.evidence and "+1h" in criterion.evidence
+
+
+def _shortening_edits(version: ScheduleVersion) -> list[dict]:
+    """One edit per section: shorten its meeting to a minute, same day and start."""
+    edits: list[dict] = []
+    for key, write in version.assignment.sections.items():
+        times = parse_meeting_times(list(write.meeting_times))
+        assert times is not None
+        _, start_min, _ = times
+        edits.append(
+            {"section": f"{key.course_id}-{key.section}", "end_min": start_min + 1}
+        )
+    return edits
+
+
+def test_a_hand_edit_that_removes_the_solvers_overload_passes_no_silent_overloads(
+    client, registrar, replay_fixture, session_factory
+):
+    """A tiny edit that removes the solver's overload has no silent overload."""
+    overloaded_term = {"contact_hour_limit": 1, "faculty_ids": ("F1", "F2")}
+    solver_report = poll(
+        client, start_replay(client, registrar, replay_fixture.files_for(**overloaded_term))
+    )
+    assert {c.name: c for c in solver_report["criteria"]}["no_silent_overloads"].passed is True
+    assert solver_report["quality_by_profile"]["least-disruption"]["overloads"]
+    with session_factory() as session:
+        chosen = session.scalar(
+            select(ScheduleVersion).order_by(ScheduleVersion.version.desc()).limit(1)
+        )
+        assert chosen is not None
+        edits = _shortening_edits(chosen)
+    assert edits
+
+    report = poll(
+        client,
+        start_replay(
+            client,
+            registrar,
+            replay_fixture.files_for(manual_edits=edits, **overloaded_term),
+        ),
+    )
+    criterion = {c.name: c for c in report["criteria"]}["no_silent_overloads"]
+    assert criterion.passed is True
+    assert "no contact-hour overload" in criterion.evidence
+    assert "silent" not in criterion.evidence.lower()
+
+
+def test_the_pipeline_warms_the_solver_up_before_measuring(
+    client, registrar, replay_fixture, monkeypatch
+):
+    """The first CP-SAT call must be a throwaway warm-up, not the first measurement."""
+    from campus_sat.replay import pipeline as replay_pipeline
+
+    calls: list[int] = []
+    real_solve = replay_pipeline.solve
+
+    def spy(inp, config=None, *, measurement=False):
+        calls.append(len(inp.sections))
+        return real_solve(inp, config, measurement=measurement)
+
+    monkeypatch.setattr(replay_pipeline, "solve", spy)
+    report = poll(client, start_replay(client, registrar, replay_fixture.files))
+    # One throwaway warm-up run before every measured run.
+    assert len(calls) == len(report["time_to_optimal"]) + 1
+    assert calls[0] == calls[1]  # the warm-up solves the provisional input too
+    assert report["warmup_seconds"] > 0
+
+
+def test_the_budget_recommendation_records_the_run_that_drove_each_scale(
+    client, registrar, replay_fixture
+):
+    report = poll(client, start_replay(client, registrar, replay_fixture.files))
+    rates = {
+        measurement.job: measurement.runtime_seconds / measurement.sections
+        for measurement in report["time_to_optimal"]
+    }
+    worst = max(rates.values())
+    drivers = report["budget_driver"]
+    assert set(drivers) == set(report["budget_recommendation"]) == {"small", "medium", "large"}
+    for job in drivers.values():
+        assert rates[job] == worst
+
+
+def test_the_replay_and_the_options_comparison_share_profile_and_section_conventions(
+    client, registrar, replay_fixture, monkeypatch
+):
+    from campus_sat.projection.engine import projected_sections
+    from campus_sat.replay import pipeline as replay_pipeline
+    from campus_sat.schedule import options as schedule_options
+    from campus_sat.solver.job_runner import (
+        DEFAULT_ENROLLMENT,
+        projected_section_capacity,
+        section_ids,
+    )
+    from campus_sat.solver.models import SolveInput, TermGrid
+
+    assert section_ids("CHEM-101", 3) == ["CHEM-101-01", "CHEM-101-02", "CHEM-101-03"]
+    assert projected_section_capacity(None, "CHEM-101") == DEFAULT_ENROLLMENT
+    assert projected_section_capacity(
+        {"assumptions": {"section_capacity": {"CHEM-101": {"value": 6}}}}, "CHEM-101"
+    ) == 6
+    assert replay_pipeline.section_ids is section_ids
+    assert replay_pipeline.projected_sections is projected_sections
+
+    profile = schedule_options.get_weight_profile("faculty-friendly")
+    sample = SolveInput(term=TermGrid(days=["MON"], slots_per_day_minutes=[(480, 600)]))
+    applied = schedule_options.apply_profile(profile, sample)
+    assert applied.weights == schedule_options.objective_weights(profile)
+    assert applied.allow_overload == schedule_options.allows_overload(profile)
+
+    seen: list[str] = []
+    real_apply = schedule_options.apply_profile
+
+    def spy(profile, solve_input):
+        seen.append(profile.id)
+        return real_apply(profile, solve_input)
+
+    monkeypatch.setattr(schedule_options, "apply_profile", spy)
+    monkeypatch.setattr(replay_pipeline, "apply_profile", spy)
+    report = poll(client, start_replay(client, registrar, replay_fixture.files))
+    # The options comparison applies each profile once; the replay measures the
+    # same profile input once more through the same helper.
+    assert seen.count("least-disruption") == 2
+    assert seen.count("faculty-friendly") == 2
+    assert set(report["quality_by_profile"]) == {"least-disruption", "faculty-friendly"}

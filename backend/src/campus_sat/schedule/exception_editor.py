@@ -282,7 +282,7 @@ def apply_exception_edit(
 
     reference_placements = reference_schedule(reference_assignment.sections).placements
     edited_placements = reference_schedule(edited.sections).placements
-    output, local_input = _local_re_solve(
+    output, local_input = local_re_solve(
         inputs, edited_placements, current_constraint_config(session)
     )
     diagnostic = _real_diagnostic(output.diagnostic, inputs)
@@ -509,7 +509,7 @@ def _validate_against_inputs(solve_input: SolveInput, changes: Sequence[_Change]
 # --- the local re-solve ---------------------------------------------------------------
 
 
-def _local_re_solve(
+def local_re_solve(
     inputs: ReoptimisationInputs,
     placements: Mapping[str, Placement],
     config: ConstraintConfig | None = None,
@@ -531,7 +531,10 @@ def _local_re_solve(
       eligibility/double-booking, faculty double-booking and contact-hour
       overloads and every student clash are the kernel's own verdict.
 
-    Returns the kernel's output and the input it ran on.
+    Returns the kernel's output and the input it ran on. The acceptance replay
+    re-solves the schedule it is about to approve through this same call, so the
+    metrics it reports - the contact-hour overloads among them - are measured on
+    the approved schedule itself.
     """
     base = inputs.solve_input
     synthetic = {section_id: f"~{section_id}" for section_id in placements}

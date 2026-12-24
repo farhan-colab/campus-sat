@@ -47,6 +47,7 @@ The mapping is deterministic: same pinned inputs, same `SolveInput`.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -350,6 +351,30 @@ def _term_grid(config: ConstraintConfig | None) -> TermGrid:
     )
 
 
+def section_ids(course_id: str, count: int) -> list[str]:
+    """The kernel section ids a course's `count` projected sections name, in order.
+
+    `course_id` with `sections = N` yields `"{course_id}-01"` ... `"{course_id}-{N:02d}"`
+    (zero sections yield none) - the kernel ids the placements of a solve use and
+    the replay maps onto PeopleSoft's `(Term, Course, 001..)` section keys
+    (`projection.engine.projected_sections`).
+    """
+    return [f"{course_id}-{index:02d}" for index in range(1, count + 1)]
+
+
+def projected_section_capacity(projection_payload: Mapping | None, course_id: str) -> int:
+    """The seats per section the projection budgeted for `course_id`.
+
+    Read from the pinned projection's `assumptions.section_capacity[course_id].value`;
+    a course the projection names no capacity for falls back to
+    `DEFAULT_ENROLLMENT`, so the seats a section is solved and written with are
+    one convention for the solve job and the acceptance replay.
+    """
+    assumptions = (projection_payload or {}).get("assumptions") or {}
+    capacities = assumptions.get("section_capacity") or {}
+    return int((capacities.get(course_id) or {}).get("value") or DEFAULT_ENROLLMENT)
+
+
 def build_solve_input(
     snapshot: Snapshot,
     projection: ProjectionVersion,
@@ -377,15 +402,14 @@ def build_solve_input(
     faculty = _faculty(payloads, setup)
 
     payload = projection.payload or {}
-    capacities = (payload.get("assumptions") or {}).get("section_capacity") or {}
     sections: list[SectionRequirement] = []
     for course_id, course in (payload.get("courses") or {}).items():
         count = int(course.get("sections") or 0)
-        enrollment = int((capacities.get(course_id) or {}).get("value") or DEFAULT_ENROLLMENT)
-        for index in range(1, count + 1):
+        enrollment = projected_section_capacity(payload, course_id)
+        for section_id in section_ids(course_id, count):
             sections.append(
                 SectionRequirement(
-                    section_id=f"{course_id}-{index:02d}",
+                    section_id=section_id,
                     course_id=course_id,
                     meetings_per_week=DEFAULT_MEETINGS_PER_WEEK,
                     session_minutes=DEFAULT_SESSION_MINUTES,

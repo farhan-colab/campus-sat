@@ -22,15 +22,28 @@ the Phase 1 chain on it, in order:
 Every solver pass is additionally measured (`solve(..., measurement=True)`:
 single worker, fixed seed, no time limit, so the runtime is the time to a proven
 optimum) to record `time_to_optimal` and `quality_by_profile` and to derive the
-per-institute-scale `budget_recommendation`.
+per-institute-scale `budget_recommendation` (whose `budget_driver` names the run
+that set each scale). One throwaway warm-up solve runs first: CP-SAT's first
+call in a process absorbs one-time solver initialisation, and that would
+otherwise be charged to the first measurement and make the budget recommendation
+not reproducible.
 
 The five acceptance criteria are then evaluated, in order, from those outputs
 (`hard_violations`, `demand_matched`, `no_silent_overloads`, `registrar_effort`,
 `accepted_without_manual_edits`). A criterion the run has no real data for is
 `None` (blocked, never fake-passed): `registrar_effort` needs a manual baseline.
-`signoff_ready` is true only for a real dataset (`data_source == "real"`) with a
-manual baseline and every criterion passing - a fixture dataset is synthetic and
-can never produce a go/no-go.
+`no_silent_overloads` is measured on the schedule actually being approved: the
+approved placement is re-solved pinned through the exception editor's local
+re-solve (the hand-edited schedule or the solver's option, whichever the
+Registrar approved) and every overload it carries must be flagged on the
+approved version's impact report.
+
+`signoff_ready` is true only for a dataset this pipeline *verifies* as real and
+whose criteria (with a manual baseline) all pass. `data_source` is a claim, not
+a proof: a real dataset must carry a provenance attestation naming its own
+content digest, and its content must not be the synthetic fixture's
+(`SYNTHETIC_FIXTURE_SHA256`). Anything else is treated as synthetic: a relabelled
+fixture payload can never produce a go/no-go, and `signoff_blocked` says why.
 
 The dataset is the only input: `ReplayDataset.term` carries the completed term's
 IB datasets and the pipeline loads them through an IB adapter built from them;
@@ -39,22 +52,22 @@ a dataset without inline term rows reads the platform's `ib` adapter instead.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import JSON, DateTime, String, Text, Uuid
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from campus_sat.config.constraint_config import ConstraintConfig, current_constraint_config
 from campus_sat.config.weight_profiles import (
     DEFAULT_PROFILE_IDS,
-    allows_overload,
     current_weight_profiles,
     get_weight_profile,
-    objective_weights,
 )
 from campus_sat.db.models import Base, ProjectionVersion, utcnow
 from campus_sat.export.reconciliation import summarise_outcomes
@@ -73,15 +86,22 @@ from campus_sat.ib.contracts import (
     StudentDTO,
 )
 from campus_sat.ib.fake_ib import FakeIB, TermFixture
-from campus_sat.projection.engine import create_projection_version, project
+from campus_sat.projection.engine import (
+    create_projection_version,
+    project,
+    projected_sections,
+)
 from campus_sat.rbac.capabilities import Actor
 from campus_sat.replay.report import (
+    DATA_SOURCE_FIXTURE,
     DATA_SOURCE_REAL,
     CriterionResult,
     EffortComparison,
     GapRecord,
     JobMeasurement,
+    ProvenanceRecord,
     ReplayReport,
+    budget_drivers,
     derive_budget_recommendation,
     gap_severity,
 )
@@ -90,18 +110,20 @@ from campus_sat.schedule.exception_editor import (
     SolverGapRecordView,
     apply_exception_edit,
     get_gap_record,
+    local_re_solve,
 )
 from campus_sat.schedule.impact import ImpactReport
-from campus_sat.schedule.options import generate_options
+from campus_sat.schedule.options import apply_profile, generate_options
 from campus_sat.schedule.reexport import (
+    build_local_inputs,
     build_reoptimisation_inputs,
     format_meeting_times,
+    reference_schedule,
     reoptimise,
 )
 from campus_sat.schedule.versions import (
     ScheduleAssignment,
     ScheduleVersion,
-    section_key,
 )
 from campus_sat.setup.service import publish_setup
 from campus_sat.setup.validation import SetupDraft
@@ -113,14 +135,22 @@ from campus_sat.solver.job_models import (
     SolveJobView,
 )
 from campus_sat.solver.job_runner import (
-    DEFAULT_ENROLLMENT,
     build_solve_input,
     poll_job,
+    projected_section_capacity,
     run_next_job,
+    section_ids,
     submit_solve,
 )
 from campus_sat.solver.kernel import solve
-from campus_sat.solver.models import Placement, SolveInput, SolveMetrics, SolveOutput
+from campus_sat.solver.models import (
+    Overload,
+    Placement,
+    SolveInput,
+    SolveMetrics,
+    SolveOutput,
+)
+from campus_sat.timeutil import iso_utc
 
 #: The weight-profile id recorded on the provisional solve job row when the
 #: dataset names no profile. The provisional solve runs the kernel's configured
@@ -135,6 +165,13 @@ _MAX_WORKER_TURNS = 32
 
 #: Export outcomes that mean the section reached PeopleSoft.
 _EXPORTED_OUTCOMES: tuple[str, ...] = ("APPLIED", "ALREADY_APPLIED")
+
+#: sha256 hex digest of the synthetic fixture dataset's canonical content
+#: (`tests/fixtures/replay_term`'s default payload, see `dataset_sha256`).
+#: Pinned by `tests/workflow/test_replay_pipeline.py`: a dataset whose content
+#: hashes to this is the synthetic fixture whatever its uploader declares, and
+#: can never sign a term off.
+SYNTHETIC_FIXTURE_SHA256 = "ba550f66f34bd735d54f9b86ddf539b518a206f2f2711333cafabae83d7476c2"
 
 
 class ReplayFailed(ValueError):
@@ -162,6 +199,7 @@ class ReplayRun(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     term_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    #: What the replay verified the dataset to be (`data_source_verdict`):
     #: `fixture` (synthetic, never acceptance) or `real`.
     data_source: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(
@@ -195,6 +233,35 @@ class ManualBaseline(BaseModel):
     note: str | None = None
 
 
+class DatasetProvenance(BaseModel):
+    """Attestation that a replay dataset came from a real term extract.
+
+    A real extract's uploader stamps where and when the extract was taken and
+    the sha256 of the dataset's own content (`dataset_sha256`). The fixture
+    builder never stamps one, and an attestation naming the synthetic fixture's
+    content is refused: `real` is a claim this workflow verifies against the
+    dataset, not a string it trusts.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: The source system (or extract name) the term rows were pulled from.
+    source: str = Field(min_length=1)
+    #: When the extract was taken (a timezone-aware timestamp).
+    extracted_at: datetime
+    #: Who (or what) took the extract.
+    extracted_by: str = Field(min_length=1)
+    #: The sha256 of the dataset's canonical content (`dataset_sha256`).
+    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("extracted_at")
+    @classmethod
+    def _extracted_at_has_a_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("extracted_at must be timezone-aware")
+        return value
+
+
 class ReplayDataset(BaseModel):
     """The completed term dataset one replay runs on.
 
@@ -205,8 +272,10 @@ class ReplayDataset(BaseModel):
     `setup`, `section_capacity` and `instructor_capacity` are the Registrar's
     projection inputs, `profile_ids` the weight profiles to compare and
     `manual_edits` any hand edits the Registrar makes during the replay (each is
-    captured as a solver gap). `data_source` marks fixture-only synthetic data:
-    only `real` data with a manual baseline can produce a go/no-go.
+    captured as a solver gap). `data_source` is what the uploader declares and
+    `provenance` the extract's attestation; the replay decides what the dataset
+    actually is (`data_source_verdict`), and only a verified real dataset with a
+    manual baseline can produce a go/no-go.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -215,6 +284,8 @@ class ReplayDataset(BaseModel):
     data_source: Literal["fixture", "real"] = "fixture"
     #: Free label for the dataset (a real extract names its source here).
     label: str | None = None
+    #: The extract attestation a real dataset must carry.
+    provenance: DatasetProvenance | None = None
     #: The setup master data the replay publishes (a `SetupDraft` payload).
     setup: dict = Field(default_factory=dict)
     #: Seats per section, per course (`project`'s `section_capacity`).
@@ -277,6 +348,64 @@ class ReplayDataset(BaseModel):
         )
 
 
+# --- what the dataset is, verified rather than declared ------------------------------
+
+
+def dataset_sha256(dataset: ReplayDataset) -> str:
+    """The sha256 of a dataset's canonical content - its data, not its declarations.
+
+    Everything the replay reads is hashed: the term's IB rows, the setup master
+    data, the projection assumptions and the weight profiles. Nothing the
+    uploader merely declares (`data_source`, `label`, `provenance`,
+    `manual_edits`) feeds the digest, so relabelling the synthetic fixture
+    cannot change its digest.
+    """
+    content = {
+        "term_id": dataset.term_id,
+        "term": dataset.term,
+        "setup": dataset.setup,
+        "section_capacity": dataset.section_capacity,
+        "instructor_capacity": dataset.instructor_capacity,
+        "profile_ids": dataset.profile_ids,
+    }
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def data_source_verdict(dataset: ReplayDataset) -> tuple[str, str | None]:
+    """What `dataset` verifiably is (`real` or `fixture`) and why it is not real.
+
+    `real` is effective only when the dataset (a) declares `real`, (b) carries a
+    provenance attestation naming the dataset's own content digest, and (c) is
+    not the synthetic fixture, whose content digest is pinned in
+    `SYNTHETIC_FIXTURE_SHA256`. Anything else is synthetic: a relabelled fixture
+    payload - with or without an attestation over its content - cannot sign a
+    term off. Returns the effective source and the reason it is not real (`None`
+    for a verified real dataset).
+    """
+    digest = dataset_sha256(dataset)
+    if dataset.data_source != DATA_SOURCE_REAL:
+        return DATA_SOURCE_FIXTURE, (
+            f"dataset is declared {dataset.data_source!r}: synthetic fixture data is "
+            "never acceptance data"
+        )
+    if digest == SYNTHETIC_FIXTURE_SHA256:
+        return DATA_SOURCE_FIXTURE, (
+            f"dataset content is the synthetic fixture (sha256 {digest}): relabelling "
+            "it 'real' does not make it acceptance data"
+        )
+    if dataset.provenance is None:
+        return DATA_SOURCE_FIXTURE, (
+            "no provenance attestation: a 'real' dataset needs the extract's provenance "
+            "naming its own content digest"
+        )
+    if dataset.provenance.content_sha256 != digest:
+        return DATA_SOURCE_FIXTURE, (
+            f"provenance content_sha256 does not match the dataset content (sha256 {digest})"
+        )
+    return DATA_SOURCE_REAL, None
+
+
 # --- the replay ---------------------------------------------------------------------
 
 
@@ -307,6 +436,8 @@ def run_replay(
 
     config = current_constraint_config(session)
     measurements: list[JobMeasurement] = []
+    dataset_digest = dataset_sha256(term_dataset)
+    effective_source, source_blocker = data_source_verdict(term_dataset)
 
     # 1. Snapshot 1 and the setup master data.
     snapshot1 = create_snapshot(
@@ -336,6 +467,11 @@ def run_replay(
     # 3. Provisional solve (the async solve job path) and the provisional
     #    schedule version (v1) the rest of the chain reads as its base.
     provisional_input = build_solve_input(snapshot1, projection, setup, config=config)
+    # A throwaway warm-up solve first: CP-SAT's first call in a process absorbs
+    # one-time solver initialisation, and that one-off would otherwise be
+    # charged to the first measurement (a ~100x outlier for a small term) and
+    # make the budget recommendation non-reproducible.
+    warmup = _measured_solve(provisional_input, config)
     measurements.append(
         _measure(
             "provisional_solve",
@@ -382,12 +518,8 @@ def run_replay(
     quality_by_profile: dict[str, SolveMetrics] = {}
     for profile_id in profile_ids:
         profile = get_weight_profile(profile_id, profiles)
-        profile_input = reoptimisation_inputs.solve_input.model_copy(
-            update={
-                "weights": objective_weights(profile),
-                "allow_overload": allows_overload(profile),
-            }
-        )
+        # The same profile input the options comparison solves (`apply_profile`).
+        profile_input = apply_profile(profile, reoptimisation_inputs.solve_input)
         output = _measured_solve(profile_input, reoptimisation_inputs.constraint_config)
         measurements.append(
             _measure(f"profile:{profile_id}", output, len(profile_input.sections))
@@ -426,30 +558,35 @@ def run_replay(
     export_summary = summarise_outcomes(batch.outcomes)
 
     final_impact = ImpactReport.model_validate(final_version.impact_report or {})
-    approved_metrics = quality_by_profile.get(chosen.profile_id)
+    approved_overloads = _approved_overloads(session, final_version, config)
     effort, effort_criterion = _registrar_effort(measurements, manual_baseline)
     criteria = [
         _hard_violations_criterion(final_version, final_impact, export_summary),
         _demand_matched_criterion(projection, final_version),
-        _no_silent_overloads_criterion(final_impact, approved_metrics),
+        _no_silent_overloads_criterion(final_impact, approved_overloads),
         effort_criterion,
         _accepted_without_manual_edits_criterion(term_dataset.manual_edits, solver_gaps),
     ]
-    signoff_ready = (
-        term_dataset.data_source == DATA_SOURCE_REAL
-        and manual_baseline is not None
-        and all(criterion.passed is True for criterion in criteria)
+    signoff_blocked = _signoff_blocked_reason(
+        effective_source, source_blocker, manual_baseline, criteria
     )
     return ReplayReport(
         term_id=term_id,
-        data_source=term_dataset.data_source,
+        data_source=effective_source,
+        declared_data_source=term_dataset.data_source,
+        label=term_dataset.label,
+        dataset_sha256=dataset_digest,
+        provenance=_provenance_record(term_dataset),
         criteria=criteria,
         time_to_optimal=measurements,
         quality_by_profile=quality_by_profile,
         effort=effort,
         solver_gaps=solver_gaps,
         budget_recommendation=derive_budget_recommendation(measurements),
-        signoff_ready=signoff_ready,
+        budget_driver=budget_drivers(measurements),
+        warmup_seconds=round(warmup.metrics.runtime_seconds, 6),
+        signoff_ready=(effective_source == DATA_SOURCE_REAL and signoff_blocked is None),
+        signoff_blocked=signoff_blocked,
     )
 
 
@@ -491,25 +628,28 @@ def _provisional_assignment(
     """The solved provisional schedule as the assignment an approval freezes.
 
     The job runner's solve input names a course's sections `"{course}-01"`.."02"
-    (`build_solve_input`); the projected sections PeopleSoft writes are
-    `001`.. (`projection.engine.projected_sections`), so the placement of
-    `"{course}-{index:02d}"` becomes section key `(term, course, f"{index:03d}")`.
+    (`job_runner.section_ids`); the projected sections PeopleSoft writes are
+    `001`.. (`projection.engine.projected_sections`), and the seats each section
+    holds are the projection's capacity assumption (`job_runner.
+    projected_section_capacity`). Both sides read those helpers, so the replay
+    cannot describe a section identity the solve job does not use.
     """
     payload = projection.payload or {}
     courses = payload.get("courses") or {}
-    capacities = (payload.get("assumptions") or {}).get("section_capacity") or {}
     sections: dict[SectionKey, SectionWriteDTO] = {}
     for course_id, course in courses.items():
         count = int(course.get("sections") or 0)
-        capacity = int((capacities.get(course_id) or {}).get("value") or DEFAULT_ENROLLMENT)
-        for index in range(1, count + 1):
-            job_section_id = f"{course_id}-{index:02d}"
+        capacity = projected_section_capacity(payload, course_id)
+        for job_section_id, key in zip(
+            section_ids(course_id, count),
+            projected_sections(term_id, course_id, count),
+            strict=True,
+        ):
             placement = placements.get(job_section_id)
             if placement is None:
                 raise ReplayFailed(
                     f"the provisional solve left section {job_section_id!r} unplaced"
                 )
-            key = section_key(term_id, course_id, f"{index:03d}")
             sections[key] = SectionWriteDTO(
                 key=key,
                 capacity=capacity,
@@ -520,6 +660,53 @@ def _provisional_assignment(
                 ],
             )
     return ScheduleAssignment(term_id=term_id, snapshot_id=snapshot_id, sections=sections)
+
+
+# --- what the dataset is, as the report discloses it ---------------------------------
+
+
+def _provenance_record(dataset: ReplayDataset) -> ProvenanceRecord | None:
+    """The provenance attestation the dataset carried, in the report's shape."""
+    if dataset.provenance is None:
+        return None
+    return ProvenanceRecord(
+        source=dataset.provenance.source,
+        extracted_at=iso_utc(dataset.provenance.extracted_at),
+        extracted_by=dataset.provenance.extracted_by,
+        content_sha256=dataset.provenance.content_sha256,
+    )
+
+
+def _signoff_blocked_reason(
+    effective_source: str,
+    source_blocker: str | None,
+    manual_baseline: ManualBaseline | None,
+    criteria: list[CriterionResult],
+) -> str | None:
+    """Why a run cannot produce a go/no-go (`None` when it can).
+
+    Every reason is a real gap: the dataset is not verified real, the manual
+    baseline is missing (so registrar effort is blocked), or a criterion
+    failed or stayed blocked.
+    """
+    reasons: list[str] = []
+    if source_blocker is not None:
+        reasons.append(source_blocker)
+    if manual_baseline is None:
+        reasons.append("registrar_effort is blocked: no manual baseline was supplied")
+    failed = [criterion.name for criterion in criteria if criterion.passed is False]
+    if failed:
+        reasons.append("criteria failed: " + ", ".join(failed))
+    blocked = [
+        criterion.name
+        for criterion in criteria
+        if criterion.passed is None and criterion.name != "registrar_effort"
+    ]
+    if blocked:
+        reasons.append("criteria blocked: " + ", ".join(blocked))
+    if not reasons and effective_source != DATA_SOURCE_REAL:  # pragma: no cover - consistent
+        reasons.append(f"dataset is {effective_source!r}, not a verified real extract")
+    return "; ".join(reasons) or None
 
 
 # --- measurement runs ---------------------------------------------------------------
@@ -540,6 +727,23 @@ def _measure(job: str, output: SolveOutput, sections: int) -> JobMeasurement:
         hard_violations=output.metrics.hard_violations,
         soft_penalty=output.metrics.soft_penalty,
     )
+
+
+def _approved_overloads(
+    session: Session, version: ScheduleVersion, config: ConstraintConfig | None
+) -> list[Overload]:
+    """The contact-hour overloads the kernel finds on the approved schedule itself.
+
+    The approved version's placements are re-solved with every placement pinned
+    through the exception editor's local re-solve: the same mechanism that
+    measures a Registrar hand edit. Whichever schedule the Registrar approved -
+    the solver's option or the hand-edited version - the overloads this returns
+    are the overloads that schedule actually carries.
+    """
+    inputs = build_local_inputs(session, version.term_id, version.sections)
+    placements = reference_schedule(version.sections).placements
+    output, _ = local_re_solve(inputs, placements, config)
+    return list(output.metrics.overloads)
 
 
 # --- the five criteria, in the report's order ---------------------------------------
@@ -631,43 +835,57 @@ def _demand_matched_criterion(
 
 
 def _no_silent_overloads_criterion(
-    impact: ImpactReport, measured_metrics: SolveMetrics | None
+    impact: ImpactReport, approved_overloads: list[Overload]
 ) -> CriterionResult:
     """`no_silent_overloads`: every contact-hour overload was flagged, not silent.
 
-    The approved version's impact report is what the Registrar approved on, so
-    an overload the kernel reported anywhere is only acceptable when it is on
-    that report: an overload the measured solve found but the approved report
-    does not carry is a silent overload (a failed criterion). No overload at all
-    passes.
+    Measured on the schedule actually approved: `approved_overloads` are the
+    overloads the kernel finds when the approved version's own placement is
+    re-solved pinned (`_approved_overloads`) - the solver's option or the
+    Registrar's hand-edited schedule, whichever was approved. The approved
+    version's impact report is what the Registrar approved on, so every overload
+    the approved schedule carries must be on it: one the report does not flag is
+    a silent overload (a failed criterion). No overload at all passes.
     """
     flagged = {(overload.faculty_id, overload.excess_hours) for overload in impact.overloads}
-    measured = measured_metrics.overloads if measured_metrics is not None else impact.overloads
+    measured = {(overload.faculty_id, overload.excess_hours) for overload in approved_overloads}
     silent = [
         overload
-        for overload in measured
+        for overload in approved_overloads
         if (overload.faculty_id, overload.excess_hours) not in flagged
     ]
+    undisclosed_on_schedule = [
+        overload
+        for overload in impact.overloads
+        if (overload.faculty_id, overload.excess_hours) not in measured
+    ]
     described = ", ".join(
-        f"{overload.faculty_id} +{overload.excess_hours:g}h" for overload in measured
+        f"{overload.faculty_id} +{overload.excess_hours:g}h" for overload in approved_overloads
     )
-    return CriterionResult(
-        name="no_silent_overloads",
-        passed=not silent,
-        evidence=(
-            "no contact-hour overload in the approved schedule"
-            if not measured
-            else (
-                f"{len(measured)} overload(s) flagged on the approved impact report: {described}"
-                + (
-                    "; silent (unflagged): "
-                    + ", ".join(f"{o.faculty_id} +{o.excess_hours:g}h" for o in silent)
-                    if silent
-                    else ""
-                )
+    flagged_text = ", ".join(
+        f"{overload.faculty_id} +{overload.excess_hours:g}h" for overload in impact.overloads
+    )
+    if not approved_overloads:
+        evidence = "no contact-hour overload in the approved schedule (pinned re-solve)"
+    else:
+        evidence = (
+            f"{len(approved_overloads)} overload(s) in the approved schedule "
+            f"(pinned re-solve of the approved placement): {described}; "
+            f"flagged on the approved impact report: {flagged_text or 'none'}"
+        )
+    if silent:
+        evidence += (
+            "; silent (unflagged): "
+            + ", ".join(f"{o.faculty_id} +{o.excess_hours:g}h" for o in silent)
+        )
+    if undisclosed_on_schedule:
+        evidence += (
+            "; approved report also flags overload(s) the approved schedule does not carry: "
+            + ", ".join(
+                f"{o.faculty_id} +{o.excess_hours:g}h" for o in undisclosed_on_schedule
             )
-        ),
-    )
+        )
+    return CriterionResult(name="no_silent_overloads", passed=not silent, evidence=evidence)
 
 
 def _registrar_effort(

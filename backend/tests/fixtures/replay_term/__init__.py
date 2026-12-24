@@ -82,19 +82,51 @@ def term_payload(fixture: TermFixture) -> dict:
     }
 
 
-def dataset_payload(*, manual_edits: list[dict] | tuple = (), data_source: str = "fixture") -> dict:
-    """The replay dataset payload the API takes (`POST /api/replay`'s `dataset`)."""
-    return {
+def dataset_payload(
+    *,
+    manual_edits: list[dict] | tuple = (),
+    data_source: str = "fixture",
+    contact_hour_limit: int | None = None,
+    faculty_ids: tuple[str, ...] | None = None,
+    term_name: str | None = None,
+    provenance: dict | None = None,
+) -> dict:
+    """The replay dataset payload the API takes (`POST /api/replay`'s `dataset`).
+
+    The keyword-only variations build the datasets the acceptance tests need on
+    top of the same synthetic completed term: `contact_hour_limit` rewrites the
+    setup's contact-hour limits (a tight limit makes a solve overload),
+    `faculty_ids` keeps only those faculty in the setup and the term rows (the
+    projection caps a course's sections at its qualified faculty count),
+    `term_name` relabels the term's own rows (a dataset that is no longer the
+    synthetic fixture's content) and `provenance` stamps a dataset attestation.
+    The default payload is the checked-in `dataset.json`, unchanged.
+    """
+    term = term_payload(make_replay_term())
+    setup = setup_payload()
+    if term_name is not None:
+        term["term_name"] = term_name
+    if contact_hour_limit is not None:
+        for entry in setup["faculty"]:
+            entry["contact_hour_limit"] = contact_hour_limit
+    if faculty_ids is not None:
+        keep = set(faculty_ids)
+        setup["faculty"] = [entry for entry in setup["faculty"] if entry["id"] in keep]
+        term["faculty"] = [row for row in term["faculty"] if row["faculty_id"] in keep]
+    payload = {
         "term_id": TERM_ID,
         "data_source": data_source,
         "label": "synthetic fixture-only completed term: never acceptance data",
-        "setup": setup_payload(),
+        "setup": setup,
         "section_capacity": dict(SECTION_CAPACITY),
         "instructor_capacity": {},
         "profile_ids": list(PROFILE_IDS),
         "manual_edits": [dict(edit) for edit in manual_edits],
-        "term": term_payload(make_replay_term()),
+        "term": term,
     }
+    if provenance is not None:
+        payload["provenance"] = dict(provenance)
+    return payload
 
 
 def dataset_bytes(**kwargs) -> bytes:
@@ -149,10 +181,18 @@ class ReplayFixture:
         data_source: str = "fixture",
         registrar_minutes: float | None = None,
         manual_edits: list[dict] | tuple = (),
+        contact_hour_limit: int | None = None,
+        faculty_ids: tuple[str, ...] | None = None,
+        term_name: str | None = None,
+        provenance: dict | None = None,
     ) -> dict:
         dataset_kwargs = {
             "data_source": data_source,
             "manual_edits": list(manual_edits),
+            "contact_hour_limit": contact_hour_limit,
+            "faculty_ids": faculty_ids,
+            "term_name": term_name,
+            "provenance": provenance,
         }
         if registrar_minutes is None:
             return dataset_files(**dataset_kwargs)

@@ -13,6 +13,11 @@ Running a replay acts as the Registrar through the whole chain - it pulls
 snapshots, publishes setup, projects, solves, approves and exports - so the
 actor must hold every capability those steps require. Reading a report is open,
 like polling a solve job.
+
+The endpoint is a sync `def`: the whole chain (CP-SAT solves and the solve
+worker included) runs in the threadpool, so the event loop stays free to answer
+the `GET /api/replay/{id}` polls the brief's helper sends while a replay runs
+(an unfinished run answers 409 RUNNING, not a blocked connection).
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from campus_sat.replay.pipeline import (
     ReplayFailed,
     ReplayRun,
     ReplayRunStatus,
+    data_source_verdict,
     run_replay,
 )
 from campus_sat.replay.report import ReplayReport
@@ -59,9 +65,14 @@ class ReplayAccepted(BaseModel):
     replay_id: uuid.UUID
 
 
-async def _json_body(upload: UploadFile, label: str) -> object:
-    """The JSON body of one uploaded file, or 422 when it is not valid JSON."""
-    raw = await upload.read()
+def _json_body(upload: UploadFile, label: str) -> object:
+    """The JSON body of one uploaded file, or 422 when it is not valid JSON.
+
+    Synchronous, like the endpoint it is called from: the uploaded file is
+    already parsed onto disk when the handler runs, so `upload.file.read()`
+    needs no await and no part of this endpoint blocks the event loop.
+    """
+    raw = upload.file.read()
     try:
         return json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -84,7 +95,7 @@ def _mark_failed(session, replay_run_id: uuid.UUID, exc: Exception) -> None:
 
 
 @router.post("/replay", response_model=ReplayAccepted, status_code=status.HTTP_201_CREATED)
-async def start_replay(
+def start_replay(
     session: SessionDep,
     ib: IBDep,
     actor: ActorDep,
@@ -93,16 +104,19 @@ async def start_replay(
         UploadFile | None, File(description="Optional manual baseline JSON file")
     ] = None,
 ) -> ReplayAccepted:
-    """Run a replay over the uploaded term dataset; returns its replay id."""
+    """Run a replay over the uploaded term dataset; returns its replay id.
+
+    Sync `def` on purpose: FastAPI runs it in the threadpool, so the blocking
+    chain (CP-SAT solves, the solve worker loop) never blocks the event loop
+    and `GET /api/replay/{id}` keeps answering while the replay runs.
+    """
     for capability in REPLAY_CAPABILITIES:
         require_capability(actor, capability)
 
     try:
-        replay_dataset = ReplayDataset.model_validate(
-            await _json_body(dataset, "dataset")
-        )
+        replay_dataset = ReplayDataset.model_validate(_json_body(dataset, "dataset"))
         manual_baseline = (
-            ManualBaseline.model_validate(await _json_body(baseline, "baseline"))
+            ManualBaseline.model_validate(_json_body(baseline, "baseline"))
             if baseline is not None
             else None
         )
@@ -115,7 +129,9 @@ async def start_replay(
     run = ReplayRun(
         id=uuid.uuid4(),
         term_id=replay_dataset.term_id,
-        data_source=replay_dataset.data_source,
+        # The verified source, not the declared string: a relabelled fixture
+        # payload is recorded as what it is.
+        data_source=data_source_verdict(replay_dataset)[0],
         status=ReplayRunStatus.RUNNING.value,
         created_by=actor.actor_id,
     )
@@ -159,12 +175,22 @@ async def start_replay(
             "replay_id": str(replay_run_id),
             "term_id": report.term_id,
             "data_source": report.data_source,
+            "declared_data_source": report.declared_data_source,
+            "label": report.label,
+            "dataset_sha256": report.dataset_sha256,
+            "provenance": (
+                report.provenance.model_dump(mode="json")
+                if report.provenance is not None
+                else None
+            ),
             "criteria": {
                 criterion.name: criterion.passed for criterion in report.criteria
             },
             "signoff_ready": report.signoff_ready,
+            "signoff_blocked": report.signoff_blocked,
             "solver_gaps": len(report.solver_gaps),
             "measurements": [measurement.job for measurement in report.time_to_optimal],
+            "budget_driver": report.budget_driver,
         },
     )
     session.commit()
